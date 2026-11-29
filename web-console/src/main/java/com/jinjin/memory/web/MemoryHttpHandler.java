@@ -96,6 +96,8 @@ public final class MemoryHttpHandler {
                 handleTimeline(exchange, engine, query.getOrDefault("topic", ""));
             } else if ("GET".equals(method) && "/api/explorer".equals(path)) {
                 handleExplorer(exchange, engine, query.getOrDefault("topic", ""), parseInt(query.get("limit"), 80));
+            } else if ("POST".equals(method) && "/api/console".equals(path)) {
+                handleConsole(exchange, engine, ns);
             } else {
                 sendJson(exchange, 404, Map.of("error", "Endpoint not found: " + method + " " + path));
             }
@@ -439,5 +441,136 @@ public final class MemoryHttpHandler {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record RecallPayload(String cue, Integer topK, Integer maxTokens) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record ConsolePayload(String script) {
+    }
+
+    private void handleConsole(HttpExchange exchange, MemoryEngine engine, String ns) throws IOException {
+        ConsolePayload payload = mapper.readValue(exchange.getRequestBody(), ConsolePayload.class);
+        String script = payload == null || payload.script() == null ? "" : payload.script();
+        List<Map<String, Object>> results = new ArrayList<>();
+        boolean mutated = false;
+
+        for (String rawLine : script.split("\\R")) {
+            String line = rawLine.trim();
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("--")) {
+                continue;
+            }
+            long start = System.nanoTime();
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("command", line);
+            try {
+                int sp = line.indexOf(' ');
+                String cmd = (sp < 0 ? line : line.substring(0, sp)).toLowerCase(Locale.ROOT);
+                String arg = sp < 0 ? "" : line.substring(sp + 1).trim();
+                String output = executeConsoleCommand(engine, ns, cmd, arg);
+                if ("add".equals(cmd) || "delete".equals(cmd) || "del".equals(cmd) || "forget".equals(cmd)) {
+                    mutated = true;
+                }
+                item.put("ok", true);
+                item.put("output", output);
+            } catch (Exception e) {
+                item.put("ok", false);
+                item.put("output", "ERROR: " + (e.getMessage() == null ? e.toString() : e.getMessage()));
+            }
+            double elapsedMs = Math.round((System.nanoTime() - start) / 100_000.0) / 10.0;
+            item.put("elapsedMs", elapsedMs);
+            results.add(item);
+        }
+
+        sendJson(exchange, 200, Map.of("namespace", ns, "mutated", mutated, "results", results));
+    }
+
+    private String executeConsoleCommand(MemoryEngine engine, String ns, String cmd, String arg) throws IOException {
+        return switch (cmd) {
+            case "add" -> {
+                if (arg.isBlank()) throw new IllegalArgumentException("用法: add <记忆内容>");
+                MemoryEvent saved = engine.add(arg);
+                yield String.format("已写入 [%s] id=%s topic=%s%n发生: %s | 得知: %s%n内容: %s",
+                        saved.eventType(), saved.id(), saved.topicKey(),
+                        saved.displayOccurredTime(), saved.displayLearnedTime(), saved.content());
+            }
+            case "search", "s", "pack", "p", "recall", "r" -> {
+                if (arg.isBlank()) throw new IllegalArgumentException("用法: " + cmd + " <查询线索> [--k 5] [--tokens 800]");
+                int topK = RecallRequest.DEFAULT_TOP_K;
+                int maxTokens = RecallRequest.DEFAULT_MAX_TOKENS;
+                List<String> cueParts = new ArrayList<>();
+                String[] parts = arg.split("\\s+");
+                for (int i = 0; i < parts.length; i++) {
+                    if ("--k".equals(parts[i]) && i + 1 < parts.length) {
+                        topK = parseInt(parts[++i], topK);
+                    } else if ("--tokens".equals(parts[i]) && i + 1 < parts.length) {
+                        maxTokens = parseInt(parts[++i], maxTokens);
+                    } else {
+                        cueParts.add(parts[i]);
+                    }
+                }
+                ContextPack pack = engine.selectContext(RecallRequest.of(String.join(" ", cueParts), topK, maxTokens));
+                if (pack.abstained() || pack.selectedMemories().isEmpty()) {
+                    yield "证据不足，已拒绝召回（abstained=true, 0 tokens）。";
+                }
+                StringBuilder sb = new StringBuilder();
+                sb.append(String.format("ContextPack: 选中 %d 条 | %d/%d tokens | truncated=%s%n",
+                        pack.selectedMemories().size(), pack.totalEstimatedTokens(), pack.maxTokens(), pack.truncated()));
+                for (int i = 0; i < pack.selectedMemories().size(); i++) {
+                    SelectedMemory m = pack.selectedMemories().get(i);
+                    sb.append(String.format("%n%d. [%s] (%s) score=%.2f ~%dt%n   %s%n   理由: %s",
+                            i + 1, m.eventId(), m.eventType(), m.score(), m.estimatedTokens(), m.originalContent(), m.matchReason()));
+                    if (m.isSuperseded()) {
+                        sb.append(String.format("%n   ⚠ 已被后续更正 [%s]: %s", m.supersededByEventId(), m.latestCorrectionContent()));
+                    }
+                }
+                yield sb.toString();
+            }
+            case "timeline", "time" -> {
+                if (arg.isBlank()) throw new IllegalArgumentException("用法: timeline <主题>");
+                List<TimelineEntry> entries = engine.timeline(arg);
+                if (entries.isEmpty()) yield "未找到与「" + arg + "」相关的时间轴事件。";
+                StringBuilder sb = new StringBuilder("找到 " + entries.size() + " 个时间轴事件：");
+                for (int i = 0; i < entries.size(); i++) {
+                    TimelineEntry e = entries.get(i);
+                    String rel = e.relationToPrevious() == null ? "ROOT" : e.relationToPrevious().name();
+                    sb.append(String.format("%n%d. [%s] %s (%s)%n   %s%n   发生: %s | 得知: %s",
+                            i + 1, e.event().id(), e.event().eventType(), rel, e.event().content(),
+                            e.event().displayOccurredTime(), e.event().displayLearnedTime()));
+                }
+                yield sb.toString();
+            }
+            case "recent", "list" -> {
+                int limit = parseInt(arg, 10);
+                List<MemoryEvent> list = engine.recent(Math.max(1, Math.min(50, limit)));
+                if (list.isEmpty()) yield "当前记忆库 (" + ns + ") 为空。";
+                StringBuilder sb = new StringBuilder("最近 " + list.size() + " 条记忆：");
+                for (int i = 0; i < list.size(); i++) {
+                    MemoryEvent e = list.get(i);
+                    sb.append(String.format("%n%d. [%s] (%s) #%s  %s",
+                            i + 1, e.id(), e.eventType(), e.topicKey(), e.content()));
+                }
+                yield sb.toString();
+            }
+            case "delete", "del", "forget" -> {
+                if (arg.isBlank()) throw new IllegalArgumentException("用法: delete <记忆ID前缀>");
+                boolean deleted = engine.deleteByPrefix(arg);
+                yield deleted ? "已软删除记忆: " + arg : "未找到匹配的活跃记忆: " + arg;
+            }
+            case "stats" -> {
+                MemoryStats s = engine.stats();
+                yield String.format("namespace=%s | 活跃=%d, 已删=%d, 含向量=%d, 图节点=%d, 图边=%d, 语义侧车=%s",
+                        ns, s.activeRecords(), s.deletedRecords(), s.withEmbedding(),
+                        s.graphNodes(), s.graphLinks(), s.semanticServiceUp() ? "在线" : "离线");
+            }
+            case "help" -> """
+                    支持语句（支持多行批量执行，# 或 -- 开头为注释）：
+                      add <内容>                     写入一条记忆事件
+                      search <线索> [--k 5]          ContextPack 召回（同 pack / recall）
+                      timeline <主题>                查看同主题演进时间轴
+                      recent [数量]                  查看最近记忆（默认 10 条）
+                      delete <ID前缀>                软删除一条记忆（同 forget）
+                      stats                          查看当前库统计
+                    """.trim();
+            default -> throw new IllegalArgumentException("未知语句: " + cmd + "（输入 help 查看支持的命令）");
+        };
     }
 }

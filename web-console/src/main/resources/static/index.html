@@ -223,8 +223,9 @@
       <span class="pill"><span class="dot" id="semanticDot"></span><span id="semanticLabel">语义侧车</span></span>
     </div>
     <div class="toolbar-actions">
+      <button class="btn" onclick="openConsoleView()">💻 命令台 (Console)</button>
       <button class="btn-ghost" onclick="openAddView()">➕ 写入记忆</button>
-      <button class="btn-ghost" onclick="openRecallView()">🔍 ContextPack 召回台</button>
+      <button class="btn-ghost" onclick="openRecallView()">🔍 召回台</button>
       <button class="btn-ghost" onclick="refreshCurrent()">↻ 刷新</button>
     </div>
   </header>
@@ -274,7 +275,9 @@
       activeTopic: null,
       activeEventId: null,
       prefillTopic: '',
-      prefillType: ''
+      prefillType: '',
+      consoleScript: '-- 支持多行批量执行（Cmd+Enter 或 Ctrl+Enter 直接运行）\nstats\nrecent 5\nsearch 韩立现在什么境界',
+      consoleResults: []
     };
 
     function showToast(msg) {
@@ -487,6 +490,12 @@
       renderWorkspace();
     }
 
+    function openConsoleView() {
+      state.viewMode = 'console';
+      renderSidebar();
+      renderWorkspace();
+    }
+
     async function refreshCurrent() {
       await loadNamespaces();
       showToast('已刷新 ' + state.activeNs);
@@ -631,6 +640,32 @@
               </tbody>
             </table>
           </div>
+        `;
+        return;
+      }
+
+      if (state.viewMode === 'console') {
+        crumbs.innerHTML = `<span class="link" onclick="selectNamespace('${esc(ns)}')">🗄️ ${esc(ns)}</span> / <strong>💻 命令查询台 (Console)</strong>`;
+        actions.innerHTML = `<button class="btn" onclick="runConsole()">▶ 运行语句 (⌘+Enter)</button>`;
+        body.innerHTML = `
+          <div class="card">
+            <h2>
+              <span>在记忆库「${esc(ns)}」中执行语句（add / search / pack / timeline / recent / delete / stats / help）</span>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn-ghost" onclick="fillConsole('add 张三上周一离职，我今天才知道。\\nadd HR今天确认张三已经离职。\\ntimeline 张三离职')">示例: 写入+时间轴</button>
+                <button class="btn-ghost" onclick="fillConsole('search 墨大夫对韩立是什么居心 --k 3\\ntimeline 墨大夫与夺舍真相')">示例: 检索+纠错</button>
+                <button class="btn-ghost" onclick="fillConsole('help')">help</button>
+              </div>
+            </h2>
+            <textarea id="consoleEditor" class="field" style="min-height:140px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:13px;line-height:1.6;"
+              oninput="state.consoleScript=this.value"
+              onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){event.preventDefault();runConsole();}">${esc(state.consoleScript)}</textarea>
+            <div style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;">
+              <span style="font-size:12px;color:var(--muted);">提示：支持多行批量执行，<code>#</code> 或 <code>--</code> 开头为注释；执行 <code>add</code>/<code>delete</code> 后左侧树自动刷新。</span>
+              <button class="btn" onclick="runConsole()">▶ 运行语句</button>
+            </div>
+          </div>
+          <div id="consoleOutput">${renderConsoleResultsHtml()}</div>
         `;
         return;
       }
@@ -787,6 +822,47 @@
           </table>
         </div>
       `;
+    }
+
+    function fillConsole(text) {
+      state.consoleScript = text;
+      const ed = document.getElementById('consoleEditor');
+      if (ed) ed.value = text;
+    }
+
+    function renderConsoleResultsHtml() {
+      if (!state.consoleResults.length) {
+        return '<div class="card"><div class="empty">点击「▶ 运行语句」或按 ⌘+Enter 执行上方命令。</div></div>';
+      }
+      return state.consoleResults.map(r => `
+        <div class="card" style="border-left:3px solid ${r.ok ? 'var(--green)' : 'var(--red)'};">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-family:ui-monospace,Menlo,monospace;font-size:12.5px;">
+            <span><strong>${r.ok ? '✅' : '❌'}</strong> <code>${esc(r.command)}</code></span>
+            <span style="color:var(--muted);">${r.elapsedMs} ms</span>
+          </div>
+          <pre style="white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;color:${r.ok ? 'var(--text)' : '#fca5a5'};">${esc(r.output)}</pre>
+        </div>
+      `).join('');
+    }
+
+    async function runConsole() {
+      const ed = document.getElementById('consoleEditor');
+      const script = ed ? ed.value : state.consoleScript;
+      state.consoleScript = script;
+      if (!script.trim()) { showToast('请输入至少一条语句'); return; }
+      const res = await fetch('/api/console?ns=' + encodeURIComponent(state.activeNs), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ script })
+      });
+      const data = await res.json();
+      if (!res.ok) { showToast('执行失败: ' + data.error); return; }
+      state.consoleResults = data.results || [];
+      const out = document.getElementById('consoleOutput');
+      if (out) out.innerHTML = renderConsoleResultsHtml();
+      if (data.mutated) {
+        await loadNamespaces();
+        showToast('写入/删除已完成，左侧树已刷新');
+      }
     }
 
     loadNamespaces();
