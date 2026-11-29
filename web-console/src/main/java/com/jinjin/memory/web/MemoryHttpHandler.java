@@ -280,61 +280,47 @@ public final class MemoryHttpHandler {
             nodeById.put(e.id(), dto);
         }
 
-        // Build hierarchical summary tree: Schema -> Theme -> Topic -> Leaves
-        Map<String, Map<String, Map<String, List<Map<String, Object>>>>> grouped = new LinkedHashMap<>();
+        // Build hierarchical summary tree grouped cleanly by Topic (no duplicate topic folders across themes)
+        Map<String, List<Map<String, Object>>> byTopic = new LinkedHashMap<>();
         for (Map<String, Object> node : timelineNodes) {
-            String schema = String.valueOf(node.get("schemaLabel"));
-            String theme = String.valueOf(node.get("themeLabel"));
             String topic = String.valueOf(node.get("topicKey"));
             if (topic.isBlank()) {
                 topic = "未归类事件";
             }
-            grouped.computeIfAbsent(schema, k -> new LinkedHashMap<>())
-                    .computeIfAbsent(theme, k -> new LinkedHashMap<>())
-                    .computeIfAbsent(topic, k -> new ArrayList<>())
-                    .add(node);
+            byTopic.computeIfAbsent(topic, k -> new ArrayList<>()).add(node);
         }
 
-        List<Map<String, Object>> tree = new ArrayList<>();
-        for (var schemaEntry : grouped.entrySet()) {
-            List<Map<String, Object>> themeChildren = new ArrayList<>();
-            int schemaCount = 0;
-            for (var themeEntry : schemaEntry.getValue().entrySet()) {
-                List<Map<String, Object>> topicChildren = new ArrayList<>();
-                int themeCount = 0;
-                for (var topicEntry : themeEntry.getValue().entrySet()) {
-                    List<Map<String, Object>> leaves = topicEntry.getValue();
-                    themeCount += leaves.size();
-                    MemoryEvent rev = latestRevisionByTopic.get(topicEntry.getKey());
-                    String summary = rev != null
-                            ? "最新更正：" + rev.content()
-                            : String.valueOf(leaves.getLast().get("content"));
-                    Map<String, Object> topicNode = new LinkedHashMap<>();
-                    topicNode.put("level", "TOPIC");
-                    topicNode.put("label", topicEntry.getKey());
-                    topicNode.put("summary", summary);
-                    topicNode.put("hasCorrection", rev != null);
-                    topicNode.put("count", leaves.size());
-                    topicNode.put("leaves", leaves);
-                    topicChildren.add(topicNode);
-                }
-                schemaCount += themeCount;
-                Map<String, Object> themeNode = new LinkedHashMap<>();
-                themeNode.put("level", "THEME");
-                themeNode.put("label", themeEntry.getKey());
-                themeNode.put("summary", topicChildren.size() + " 个主题分支 · 共 " + themeCount + " 条记忆叶子");
-                themeNode.put("count", themeCount);
-                themeNode.put("children", topicChildren);
-                themeChildren.add(themeNode);
-            }
-            Map<String, Object> schemaNode = new LinkedHashMap<>();
-            schemaNode.put("level", "SCHEMA");
-            schemaNode.put("label", schemaEntry.getKey());
-            schemaNode.put("summary", themeChildren.size() + " 个领域分类 · 共 " + schemaCount + " 条记忆");
-            schemaNode.put("count", schemaCount);
-            schemaNode.put("children", themeChildren);
-            tree.add(schemaNode);
+        List<Map<String, Object>> topicChildren = new ArrayList<>();
+        for (var topicEntry : byTopic.entrySet()) {
+            List<Map<String, Object>> leaves = topicEntry.getValue();
+            MemoryEvent rev = latestRevisionByTopic.get(topicEntry.getKey());
+            String summary = rev != null
+                    ? "最新更正：" + rev.content()
+                    : String.valueOf(leaves.getLast().get("content"));
+            Map<String, Object> topicNode = new LinkedHashMap<>();
+            topicNode.put("level", "TOPIC");
+            topicNode.put("label", topicEntry.getKey());
+            topicNode.put("summary", summary);
+            topicNode.put("hasCorrection", rev != null);
+            topicNode.put("count", leaves.size());
+            topicNode.put("leaves", leaves);
+            topicChildren.add(topicNode);
         }
+
+        Map<String, Object> themeNode = new LinkedHashMap<>();
+        themeNode.put("level", "THEME");
+        themeNode.put("label", "主题目录");
+        themeNode.put("summary", topicChildren.size() + " 个主题分支 · 共 " + timelineNodes.size() + " 条记忆叶子");
+        themeNode.put("count", timelineNodes.size());
+        themeNode.put("children", topicChildren);
+
+        Map<String, Object> schemaNode = new LinkedHashMap<>();
+        schemaNode.put("level", "SCHEMA");
+        schemaNode.put("label", "记忆总库");
+        schemaNode.put("summary", topicChildren.size() + " 个主题 · 共 " + timelineNodes.size() + " 条记忆");
+        schemaNode.put("count", timelineNodes.size());
+        schemaNode.put("children", List.of(themeNode));
+        List<Map<String, Object>> tree = List.of(schemaNode);
 
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("topicFilter", topicFilter == null ? "" : topicFilter.trim());

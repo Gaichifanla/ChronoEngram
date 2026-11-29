@@ -26,9 +26,12 @@ public final class RecallQueryNormalizer {
                 .replace("会不会有问题", "")
                 .replace("有没有问题", "")
                 .replace("要注意什么", "")
+                .replace("现在什么", "")
+                .replace("目前什么", "")
                 .replace("是多少", "")
                 .replace("是什么", "")
                 .replace("有哪些", "")
-                .replace("怎么办", "");
+                .replace("怎么办", "")
+                .replace("什么", "");
     }
 }
