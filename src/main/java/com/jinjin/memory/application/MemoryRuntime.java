@@ -1,5 +1,6 @@
 package com.jinjin.memory.application;
 
+import com.jinjin.memory.api.MemoryEngine;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.infrastructure.associative.AssociativeMemoryEngine;
 import com.jinjin.memory.infrastructure.associative.SparseUnitEncoder;
@@ -145,6 +146,10 @@ public final class MemoryRuntime implements AutoCloseable {
                 dataDir.resolve("keyword-index.jsonl")
         );
         return new MemoryRuntime(service, dataSource);
+    }
+
+    public MemoryEngine engine() {
+        return memoryService;
     }
 
     public MemoryCommandService commandService() {

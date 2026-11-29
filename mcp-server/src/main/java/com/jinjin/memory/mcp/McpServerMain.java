@@ -33,11 +33,12 @@ public final class McpServerMain {
         ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
         try (MemoryRuntime runtime = MemoryRuntime.createDefault()) {
+            var engine = runtime.engine();
             McpToolRegistry registry = new McpToolRegistry().registerAll(List.of(
-                    new MemoryAddTool(runtime.commandService()),
-                    new MemoryRecallTool(runtime.queryService()),
-                    new MemoryTimelineTool(runtime.queryService()),
-                    new MemoryStatsTool(runtime.queryService())
+                    new MemoryAddTool(engine),
+                    new MemoryRecallTool(engine),
+                    new MemoryTimelineTool(engine),
+                    new MemoryStatsTool(engine)
             ));
             McpProtocolHandler handler = new McpProtocolHandler(registry, mapper);
 

@@ -3,7 +3,7 @@ package com.jinjin.memory.mcp.tools;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.jinjin.memory.application.MemoryCommandService;
+import com.jinjin.memory.api.MemoryEngine;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.mcp.core.AbstractMcpTool;
 import com.jinjin.memory.mcp.core.JsonSchemaBuilder;
@@ -11,11 +11,11 @@ import com.jinjin.memory.mcp.core.JsonSchemaBuilder;
 import java.io.IOException;
 
 public final class MemoryAddTool extends AbstractMcpTool<MemoryAddTool.Request, MemoryAddTool.Response> {
-    private final MemoryCommandService commandService;
+    private final MemoryEngine engine;
 
-    public MemoryAddTool(MemoryCommandService commandService) {
+    public MemoryAddTool(MemoryEngine engine) {
         super(Request.class);
-        this.commandService = commandService;
+        this.engine = engine;
     }
 
     @Override
@@ -47,7 +47,7 @@ public final class MemoryAddTool extends AbstractMcpTool<MemoryAddTool.Request, 
 
     @Override
     protected Response execute(Request request) throws IOException {
-        MemoryEvent saved = commandService.add(request.content().trim());
+        MemoryEvent saved = engine.add(request.content().trim());
         return new Response(
                 saved.id(),
                 saved.topicKey(),

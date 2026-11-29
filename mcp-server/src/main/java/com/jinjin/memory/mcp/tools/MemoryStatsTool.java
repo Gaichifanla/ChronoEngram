@@ -3,7 +3,7 @@ package com.jinjin.memory.mcp.tools;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.jinjin.memory.application.MemoryQueryService;
+import com.jinjin.memory.api.MemoryEngine;
 import com.jinjin.memory.domain.MemoryStats;
 import com.jinjin.memory.mcp.core.AbstractMcpTool;
 import com.jinjin.memory.mcp.core.JsonSchemaBuilder;
@@ -11,11 +11,11 @@ import com.jinjin.memory.mcp.core.JsonSchemaBuilder;
 import java.io.IOException;
 
 public final class MemoryStatsTool extends AbstractMcpTool<MemoryStatsTool.Request, MemoryStatsTool.Response> {
-    private final MemoryQueryService queryService;
+    private final MemoryEngine engine;
 
-    public MemoryStatsTool(MemoryQueryService queryService) {
+    public MemoryStatsTool(MemoryEngine engine) {
         super(Request.class);
-        this.queryService = queryService;
+        this.engine = engine;
     }
 
     @Override
@@ -35,7 +35,7 @@ public final class MemoryStatsTool extends AbstractMcpTool<MemoryStatsTool.Reque
 
     @Override
     protected Response execute(Request request) throws IOException {
-        MemoryStats stats = queryService.stats();
+        MemoryStats stats = engine.stats();
         return new Response(
                 stats.totalRecords(),
                 stats.activeRecords(),

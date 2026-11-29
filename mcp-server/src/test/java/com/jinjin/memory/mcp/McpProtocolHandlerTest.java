@@ -3,17 +3,12 @@ package com.jinjin.memory.mcp;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
-import com.jinjin.memory.application.MemoryCommandService;
-import com.jinjin.memory.application.MemoryQueryService;
-import com.jinjin.memory.domain.AssociativeRecallResult;
-import com.jinjin.memory.domain.BenchmarkReport;
+import com.jinjin.memory.api.MemoryEngine;
 import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.EventType;
-import com.jinjin.memory.domain.LifeSeedResult;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.MemoryStats;
 import com.jinjin.memory.domain.RecallRequest;
-import com.jinjin.memory.domain.SearchResult;
 import com.jinjin.memory.domain.SelectedMemory;
 import com.jinjin.memory.domain.TemporalPrecision;
 import com.jinjin.memory.domain.TemporalRange;
@@ -37,11 +32,12 @@ class McpProtocolHandlerTest {
     private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
     private McpProtocolHandler newHandler() {
+        MemoryEngine engine = stubEngine();
         McpToolRegistry registry = new McpToolRegistry().registerAll(List.of(
-                new MemoryAddTool(stubCommands()),
-                new MemoryRecallTool(stubQueries()),
-                new MemoryTimelineTool(stubQueries()),
-                new MemoryStatsTool(stubQueries())
+                new MemoryAddTool(engine),
+                new MemoryRecallTool(engine),
+                new MemoryTimelineTool(engine),
+                new MemoryStatsTool(engine)
         ));
         return new McpProtocolHandler(registry, mapper);
     }
@@ -89,7 +85,6 @@ class McpProtocolHandlerTest {
     void enforcesValidationAndRejectsDuplicateRegistration() throws Exception {
         McpProtocolHandler handler = newHandler();
 
-        // Missing required 'content' for memory_add
         String invalidResp = handler.handleMessage(
                 "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_add\",\"arguments\":{}}}"
         ).orElseThrow();
@@ -97,9 +92,8 @@ class McpProtocolHandlerTest {
         assertTrue(invalidRoot.path("result").path("isError").asBoolean());
         assertTrue(invalidRoot.path("result").path("content").get(0).path("text").asText().contains("content"));
 
-        // Duplicate registration must fail fast
-        McpToolRegistry registry = new McpToolRegistry().register(new MemoryStatsTool(stubQueries()));
-        assertThrows(IllegalStateException.class, () -> registry.register(new MemoryStatsTool(stubQueries())));
+        McpToolRegistry registry = new McpToolRegistry().register(new MemoryStatsTool(stubEngine()));
+        assertThrows(IllegalStateException.class, () -> registry.register(new MemoryStatsTool(stubEngine())));
     }
 
     @Test
@@ -112,8 +106,8 @@ class McpProtocolHandlerTest {
         assertTrue(root.path("result").path("isError").asBoolean());
     }
 
-    private static MemoryCommandService stubCommands() {
-        return new MemoryCommandService() {
+    private static MemoryEngine stubEngine() {
+        return new MemoryEngine() {
             @Override
             public MemoryEvent add(String content) {
                 Instant now = Instant.parse("2026-11-29T10:00:00Z");
@@ -122,19 +116,6 @@ class McpProtocolHandlerTest {
                         TemporalRange.point(now, TemporalPrecision.EXACT, "", 1.0), now, "user", 1.0, false);
             }
 
-            @Override public boolean deleteByPrefix(String idPrefix) { return false; }
-            @Override public int seedBasicKnowledge(int count) { return 0; }
-            @Override public LifeSeedResult seedLifeMemories(int count) { return null; }
-            @Override public int seedCanonicalLifeStory() { return 0; }
-            @Override public int reindexGraph() { return 0; }
-            @Override public int reindexKeywords() { return 0; }
-            @Override public int rebuildAssociativeMemory() { return 0; }
-            @Override public int backfillEmbeddings(int limit, boolean force) { return 0; }
-        };
-    }
-
-    private static MemoryQueryService stubQueries() {
-        return new MemoryQueryService() {
             @Override
             public ContextPack selectContext(RecallRequest request) {
                 Instant now = Instant.parse("2026-11-29T10:00:00Z");
@@ -148,12 +129,9 @@ class McpProtocolHandlerTest {
                 return new ContextPack(request.cue(), List.of(item), 48, request.maxTokens(), false, false);
             }
 
-            @Override public List<MemoryEvent> list() { return List.of(); }
+            @Override public List<TimelineEntry> timeline(String topic) { return List.of(); }
             @Override public Optional<MemoryEvent> findByPrefix(String idPrefix) { return Optional.empty(); }
-            @Override public List<SearchResult> search(String query, int limit) { return List.of(); }
-            @Override public List<AssociativeRecallResult> recall(String query, int limit) { return List.of(); }
-            @Override public List<TimelineEntry> timeline(String query) { return List.of(); }
-            @Override public BenchmarkReport benchmarkLife() { return null; }
+            @Override public boolean deleteByPrefix(String idPrefix) { return false; }
             @Override public MemoryStats stats() {
                 return new MemoryStats(1, 1, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, false, 0, 0, 0);
             }

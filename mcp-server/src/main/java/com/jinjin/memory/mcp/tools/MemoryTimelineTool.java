@@ -3,7 +3,7 @@ package com.jinjin.memory.mcp.tools;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.jinjin.memory.application.MemoryQueryService;
+import com.jinjin.memory.api.MemoryEngine;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.TimelineEntry;
 import com.jinjin.memory.mcp.core.AbstractMcpTool;
@@ -13,11 +13,11 @@ import java.io.IOException;
 import java.util.List;
 
 public final class MemoryTimelineTool extends AbstractMcpTool<MemoryTimelineTool.Request, MemoryTimelineTool.Response> {
-    private final MemoryQueryService queryService;
+    private final MemoryEngine engine;
 
-    public MemoryTimelineTool(MemoryQueryService queryService) {
+    public MemoryTimelineTool(MemoryEngine engine) {
         super(Request.class);
-        this.queryService = queryService;
+        this.engine = engine;
     }
 
     @Override
@@ -45,7 +45,7 @@ public final class MemoryTimelineTool extends AbstractMcpTool<MemoryTimelineTool
     @Override
     protected Response execute(Request request) throws IOException {
         String topic = request.topic().trim();
-        List<EntryItem> items = queryService.timeline(topic).stream()
+        List<EntryItem> items = engine.timeline(topic).stream()
                 .map(MemoryTimelineTool::toEntryItem)
                 .toList();
         return new Response(topic, items.size(), items);

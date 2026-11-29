@@ -5,7 +5,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.jinjin.memory.application.MemoryQueryService;
+import com.jinjin.memory.api.MemoryEngine;
 import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.RecallRequest;
 import com.jinjin.memory.domain.SelectedMemory;
@@ -18,11 +18,11 @@ import java.time.format.DateTimeParseException;
 import java.util.List;
 
 public final class MemoryRecallTool extends AbstractMcpTool<MemoryRecallTool.Request, MemoryRecallTool.Response> {
-    private final MemoryQueryService queryService;
+    private final MemoryEngine engine;
 
-    public MemoryRecallTool(MemoryQueryService queryService) {
+    public MemoryRecallTool(MemoryEngine engine) {
         super(Request.class);
-        this.queryService = queryService;
+        this.engine = engine;
     }
 
     @Override
@@ -73,7 +73,7 @@ public final class MemoryRecallTool extends AbstractMcpTool<MemoryRecallTool.Req
                 0.0
         );
 
-        ContextPack pack = queryService.selectContext(recallRequest);
+        ContextPack pack = engine.selectContext(recallRequest);
         List<MemoryItem> items = pack.selectedMemories().stream()
                 .map(MemoryRecallTool::toItem)
                 .toList();

@@ -1,5 +1,6 @@
 package com.jinjin.memory.application;
 
+import com.jinjin.memory.api.MemoryEngine;
 import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.MemoryLayer;
 import com.jinjin.memory.domain.MemoryNode;
@@ -52,7 +53,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.LinkedHashMap;
 
-public class DefaultMemoryService implements MemoryCommandService, MemoryQueryService {
+public class DefaultMemoryService implements MemoryEngine, MemoryCommandService, MemoryQueryService {
     private static final int EMBED_BATCH_SIZE = 32;
     private static final int SEARCH_CANDIDATE_CAP = 6000;
     private static final int SEARCH_RECENT_FALLBACK = 4000;
