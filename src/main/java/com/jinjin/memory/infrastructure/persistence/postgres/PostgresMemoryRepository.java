@@ -382,6 +382,25 @@ public class PostgresMemoryRepository implements MemoryRepository {
         }
     }
 
+    public Map<String, Long> countActiveByNamespace() throws IOException {
+        String sql = "SELECT namespace, COUNT(*) AS cnt FROM memory_events WHERE NOT deleted GROUP BY namespace ORDER BY namespace ASC";
+        Map<String, Long> result = new java.util.LinkedHashMap<>();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                result.put(rs.getString("namespace"), rs.getLong("cnt"));
+            }
+            return result;
+        } catch (SQLException e) {
+            throw new IOException("统计 namespace 失败: " + e.getMessage(), e);
+        }
+    }
+
+    public DataSource dataSource() {
+        return dataSource;
+    }
+
     private void bindUpsert(Connection connection, PreparedStatement ps, MemoryEvent record) throws SQLException {
         ps.setString(1, record.id());
         ps.setString(2, namespace);

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.jinjin.memory.api.MemoryEngine;
+import com.jinjin.memory.application.MemoryRuntime;
 import com.jinjin.memory.domain.AddMemoryRequest;
 import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.EventType;
@@ -36,19 +37,16 @@ import java.util.Set;
  * Clean JSON REST API handler exposing {@link MemoryEngine} to the Web Console.
  */
 public final class MemoryHttpHandler {
-    private final MemoryEngine engine;
+    private final MemoryRuntime runtime;
     private final ObjectMapper mapper;
-    private final String namespace;
     private final String storageMode;
 
-    public MemoryHttpHandler(MemoryEngine engine) {
-        this.engine = engine;
+    public MemoryHttpHandler(MemoryRuntime runtime) {
+        this.runtime = runtime;
         this.mapper = new ObjectMapper()
                 .registerModule(new JavaTimeModule())
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
-        boolean pg = PostgresConfig.isPostgresEnabled();
-        this.storageMode = pg ? "PostgreSQL" : "JSONL";
-        this.namespace = pg ? PostgresConfig.fromEnvironment().namespace() : "local";
+        this.storageMode = PostgresConfig.isPostgresEnabled() ? "PostgreSQL" : "JSONL";
     }
 
     public void handleStaticIndex(HttpExchange exchange) throws IOException {
@@ -74,24 +72,30 @@ public final class MemoryHttpHandler {
         String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
         String path = exchange.getRequestURI().getPath();
         Map<String, String> query = parseQuery(exchange.getRequestURI().getRawQuery());
+        String ns = query.getOrDefault("ns", runtime.defaultNamespace());
 
         try {
+            if ("GET".equals(method) && "/api/namespaces".equals(path)) {
+                handleNamespaces(exchange);
+                return;
+            }
+            MemoryEngine engine = runtime.engineForNamespace(ns);
             if ("GET".equals(method) && "/api/stats".equals(path)) {
-                handleStats(exchange);
+                handleStats(exchange, engine, ns);
             } else if ("GET".equals(method) && "/api/recent".equals(path)) {
                 int limit = parseInt(query.get("limit"), 20);
-                handleRecent(exchange, Math.max(1, Math.min(100, limit)));
+                handleRecent(exchange, engine, Math.max(1, Math.min(100, limit)));
             } else if ("POST".equals(method) && "/api/memories".equals(path)) {
-                handleAdd(exchange);
+                handleAdd(exchange, engine);
             } else if ("DELETE".equals(method) && path.startsWith("/api/memories/")) {
                 String idPrefix = path.substring("/api/memories/".length()).trim();
-                handleDelete(exchange, idPrefix);
+                handleDelete(exchange, engine, idPrefix);
             } else if ("POST".equals(method) && "/api/recall".equals(path)) {
-                handleRecall(exchange);
+                handleRecall(exchange, engine);
             } else if ("GET".equals(method) && "/api/timeline".equals(path)) {
-                handleTimeline(exchange, query.getOrDefault("topic", ""));
+                handleTimeline(exchange, engine, query.getOrDefault("topic", ""));
             } else if ("GET".equals(method) && "/api/explorer".equals(path)) {
-                handleExplorer(exchange, query.getOrDefault("topic", ""), parseInt(query.get("limit"), 80));
+                handleExplorer(exchange, engine, query.getOrDefault("topic", ""), parseInt(query.get("limit"), 80));
             } else {
                 sendJson(exchange, 404, Map.of("error", "Endpoint not found: " + method + " " + path));
             }
@@ -102,11 +106,23 @@ public final class MemoryHttpHandler {
         }
     }
 
-    private void handleStats(HttpExchange exchange) throws IOException {
+    private void handleNamespaces(HttpExchange exchange) throws IOException {
+        Map<String, Long> counts = runtime.listNamespaces();
+        List<Map<String, Object>> items = counts.entrySet().stream()
+                .map(e -> Map.<String, Object>of("name", e.getKey(), "activeCount", e.getValue()))
+                .toList();
+        sendJson(exchange, 200, Map.of(
+                "storageMode", storageMode,
+                "defaultNamespace", runtime.defaultNamespace(),
+                "namespaces", items
+        ));
+    }
+
+    private void handleStats(HttpExchange exchange, MemoryEngine engine, String ns) throws IOException {
         MemoryStats stats = engine.stats();
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("storageMode", storageMode);
-        body.put("namespace", namespace);
+        body.put("namespace", ns);
         body.put("totalEvents", stats.totalRecords());
         body.put("activeEvents", stats.activeRecords());
         body.put("deletedEvents", stats.deletedRecords());
@@ -117,14 +133,14 @@ public final class MemoryHttpHandler {
         sendJson(exchange, 200, body);
     }
 
-    private void handleRecent(HttpExchange exchange, int limit) throws IOException {
+    private void handleRecent(HttpExchange exchange, MemoryEngine engine, int limit) throws IOException {
         List<Map<String, Object>> items = engine.recent(limit).stream()
                 .map(MemoryHttpHandler::toEventDto)
                 .toList();
         sendJson(exchange, 200, Map.of("count", items.size(), "memories", items));
     }
 
-    private void handleAdd(HttpExchange exchange) throws IOException {
+    private void handleAdd(HttpExchange exchange, MemoryEngine engine) throws IOException {
         AddPayload payload = mapper.readValue(exchange.getRequestBody(), AddPayload.class);
         if (payload == null || payload.content() == null || payload.content().isBlank()) {
             throw new IllegalArgumentException("记忆内容不能为空");
@@ -143,7 +159,7 @@ public final class MemoryHttpHandler {
         sendJson(exchange, 200, toEventDto(saved));
     }
 
-    private void handleDelete(HttpExchange exchange, String idPrefix) throws IOException {
+    private void handleDelete(HttpExchange exchange, MemoryEngine engine, String idPrefix) throws IOException {
         if (idPrefix.isBlank()) {
             throw new IllegalArgumentException("缺少记忆 ID");
         }
@@ -151,7 +167,7 @@ public final class MemoryHttpHandler {
         sendJson(exchange, 200, Map.of("eventId", idPrefix, "deleted", deleted));
     }
 
-    private void handleRecall(HttpExchange exchange) throws IOException {
+    private void handleRecall(HttpExchange exchange, MemoryEngine engine) throws IOException {
         RecallPayload payload = mapper.readValue(exchange.getRequestBody(), RecallPayload.class);
         if (payload == null || payload.cue() == null || payload.cue().isBlank()) {
             throw new IllegalArgumentException("请输入召回线索");
@@ -170,7 +186,7 @@ public final class MemoryHttpHandler {
         sendJson(exchange, 200, body);
     }
 
-    private void handleTimeline(HttpExchange exchange, String topic) throws IOException {
+    private void handleTimeline(HttpExchange exchange, MemoryEngine engine, String topic) throws IOException {
         if (topic == null || topic.isBlank()) {
             throw new IllegalArgumentException("请输入主题关键词");
         }
@@ -180,7 +196,7 @@ public final class MemoryHttpHandler {
         sendJson(exchange, 200, Map.of("topic", topic.trim(), "count", entries.size(), "entries", entries));
     }
 
-    private void handleExplorer(HttpExchange exchange, String topicFilter, int limit) throws IOException {
+    private void handleExplorer(HttpExchange exchange, MemoryEngine engine, String topicFilter, int limit) throws IOException {
         List<MemoryEvent> events = engine.recent(Math.max(1, Math.min(200, limit)));
         String filter = topicFilter == null ? "" : topicFilter.trim().toLowerCase(Locale.ROOT);
         if (!filter.isBlank()) {

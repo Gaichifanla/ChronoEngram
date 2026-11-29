@@ -24,7 +24,7 @@ public final class WebConsoleMain {
         int port = parsePort(System.getenv("CHRONO_WEB_PORT"), DEFAULT_PORT);
 
         MemoryRuntime runtime = MemoryRuntime.createDefault();
-        MemoryHttpHandler handler = new MemoryHttpHandler(runtime.engine());
+        MemoryHttpHandler handler = new MemoryHttpHandler(runtime);
 
         HttpServer server = HttpServer.create(new InetSocketAddress(host, port), 0);
         server.createContext("/api/", handler::handleApi);

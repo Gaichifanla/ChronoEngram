@@ -51,10 +51,26 @@ public final class MemoryRuntime implements AutoCloseable {
 
     private final DefaultMemoryService memoryService;
     private final HikariDataSource postgresDataSource;
+    private final PostgresConfig pgConfig;
+    private final Path dataDir;
+    private final boolean associativeEnabled;
+    private final Map<String, MemoryEngine> enginesByNamespace = new java.util.concurrent.ConcurrentHashMap<>();
 
-    private MemoryRuntime(DefaultMemoryService memoryService, HikariDataSource postgresDataSource) {
+    private MemoryRuntime(
+            DefaultMemoryService memoryService,
+            HikariDataSource postgresDataSource,
+            PostgresConfig pgConfig,
+            Path dataDir,
+            boolean associativeEnabled
+    ) {
         this.memoryService = memoryService;
         this.postgresDataSource = postgresDataSource;
+        this.pgConfig = pgConfig;
+        this.dataDir = dataDir;
+        this.associativeEnabled = associativeEnabled;
+        if (pgConfig != null) {
+            this.enginesByNamespace.put(pgConfig.namespace(), memoryService);
+        }
     }
 
     public static MemoryRuntime createDefault() throws IOException {
@@ -72,9 +88,10 @@ public final class MemoryRuntime implements AutoCloseable {
 
         boolean postgresMode = PostgresConfig.isPostgresEnabled();
         boolean associativeEnabled = PostgresConfig.isAssociativeEnabled(postgresMode);
+        PostgresConfig pgConfig = null;
 
         if (postgresMode) {
-            PostgresConfig pgConfig = PostgresConfig.fromEnvironment();
+            pgConfig = PostgresConfig.fromEnvironment();
             dataSource = PostgresDataSourceFactory.create(pgConfig);
             PostgresMemoryRepository pgRepo = new PostgresMemoryRepository(dataSource, pgConfig);
             repository = pgRepo;
@@ -149,11 +166,79 @@ public final class MemoryRuntime implements AutoCloseable {
                 postgresMode ? null : dataDir.resolve("keyword-index.jsonl"),
                 associativeEnabled
         );
-        return new MemoryRuntime(service, dataSource);
+        return new MemoryRuntime(service, dataSource, pgConfig, dataDir, associativeEnabled);
     }
 
     public MemoryEngine engine() {
         return memoryService;
+    }
+
+    /**
+     * Returns a {@link MemoryEngine} scoped to the requested namespace, reusing the shared PG connection pool.
+     */
+    public MemoryEngine engineForNamespace(String namespace) throws IOException {
+        if (postgresDataSource == null || pgConfig == null || namespace == null || namespace.isBlank()) {
+            return memoryService;
+        }
+        String ns = namespace.trim();
+        MemoryEngine cached = enginesByNamespace.get(ns);
+        if (cached != null) {
+            return cached;
+        }
+        PostgresConfig scoped = new PostgresConfig(
+                pgConfig.jdbcUrl(), pgConfig.username(), pgConfig.password(),
+                ns, pgConfig.userId(), pgConfig.agentId(), pgConfig.maxPoolSize(), false
+        );
+        PostgresMemoryRepository pgRepo = new PostgresMemoryRepository(postgresDataSource, scoped);
+        MemoryGraphRepository graphRepo = new PostgresMemoryGraphRepository(postgresDataSource, scoped);
+        MemoryTimelineRepository timelineRepo = new PostgresMemoryTimelineRepository(postgresDataSource, scoped);
+        List<CandidateRetriever> retrievers = List.of(
+                new PgTrigramRetriever(pgRepo),
+                new PgVectorRetriever(pgRepo),
+                new PgTemporalRetriever(pgRepo)
+        );
+        TopicTimelineLoader timelineLoader = topics -> {
+            Map<String, List<MemoryEvent>> map = new LinkedHashMap<>();
+            for (String topic : topics) {
+                map.put(topic, pgRepo.findByTopicKey(topic));
+            }
+            return map;
+        };
+        Optional<SemanticServiceClient> semanticClient = SemanticServiceClient.fromEnvironment();
+        DefaultMemoryService scopedService = new DefaultMemoryService(
+                pgRepo,
+                graphRepo,
+                new MemoryIndexer(graphRepo),
+                new MemoryTimelineIndexer(timelineRepo),
+                new EventTemporalParser(),
+                new TopicKeyResolver(),
+                new BenchmarkQuestionWriter(dataDir.resolve("benchmarks").resolve("life-questions.jsonl")),
+                new SemanticEnricher(semanticClient),
+                semanticClient,
+                new SearchEngine(),
+                new HierarchicalRecallEngine(graphRepo),
+                new AssociativeMemoryEngine(new JsonlAssociativeMemoryRepository(dataDir.resolve("associative")), new SparseUnitEncoder()),
+                new HybridRecallPipeline(retrievers, timelineLoader, new ContextPackSelector()),
+                null,
+                associativeEnabled
+        );
+        enginesByNamespace.put(ns, scopedService);
+        return scopedService;
+    }
+
+    public Map<String, Long> listNamespaces() throws IOException {
+        if (postgresDataSource == null || pgConfig == null) {
+            return Map.of("local", (long) memoryService.list().size());
+        }
+        Map<String, Long> counts = new LinkedHashMap<>(
+                new PostgresMemoryRepository(postgresDataSource, pgConfig).countActiveByNamespace()
+        );
+        counts.putIfAbsent(pgConfig.namespace(), 0L);
+        return counts;
+    }
+
+    public String defaultNamespace() {
+        return pgConfig != null ? pgConfig.namespace() : "local";
     }
 
     public MemoryCommandService commandService() {
