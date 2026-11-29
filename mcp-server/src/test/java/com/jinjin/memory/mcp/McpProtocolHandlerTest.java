@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.jinjin.memory.api.MemoryEngine;
+import com.jinjin.memory.domain.AddMemoryRequest;
 import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.EventType;
 import com.jinjin.memory.domain.MemoryEvent;
@@ -106,14 +107,36 @@ class McpProtocolHandlerTest {
         assertTrue(root.path("result").path("isError").asBoolean());
     }
 
+    @Test
+    void forwardsStructuredTopicEventTypeAndEntitiesOnMemoryAdd() throws Exception {
+        McpProtocolHandler handler = newHandler();
+        String callResp = handler.handleMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\","
+                        + "\"params\":{\"name\":\"memory_add\",\"arguments\":{"
+                        + "\"content\":\"订单服务迁移推迟到2027年1月15日\","
+                        + "\"topic\":\"订单服务迁移\","
+                        + "\"event_type\":\"CORRECTION\","
+                        + "\"entities\":[\"订单服务\",\"PostgreSQL\"]}}}"
+        ).orElseThrow();
+        JsonNode root = mapper.readTree(callResp);
+        assertFalse(root.path("result").path("isError").asBoolean());
+        JsonNode body = mapper.readTree(root.path("result").path("content").get(0).path("text").asText());
+        assertEquals("订单服务迁移", body.path("topicKey").asText());
+        assertEquals("CORRECTION", body.path("eventType").asText());
+        assertEquals(2, body.path("entities").size());
+    }
+
     private static MemoryEngine stubEngine() {
         return new MemoryEngine() {
             @Override
-            public MemoryEvent add(String content) {
+            public MemoryEvent add(AddMemoryRequest request) {
                 Instant now = Instant.parse("2026-11-29T10:00:00Z");
-                return new MemoryEvent("e1", "张三离职", EventType.OBSERVATION, content, content,
-                        List.of(), List.of("张三"), "", "", "", List.of(),
-                        TemporalRange.point(now, TemporalPrecision.EXACT, "", 1.0), now, "user", 1.0, false);
+                EventType type = request.eventType() == null ? EventType.OBSERVATION : request.eventType();
+                String topic = request.topicKey().isBlank() ? "张三离职" : request.topicKey();
+                return new MemoryEvent("e1", topic, type, request.content(), request.content(),
+                        List.of(), request.entities(), "", "", "", List.of(),
+                        TemporalRange.point(now, TemporalPrecision.EXACT, "", 1.0), now,
+                        request.source().isBlank() ? "user" : request.source(), 1.0, false);
             }
 
             @Override

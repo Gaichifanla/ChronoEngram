@@ -1,5 +1,6 @@
 package com.jinjin.memory.api;
 
+import com.jinjin.memory.domain.AddMemoryRequest;
 import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.MemoryStats;
@@ -15,8 +16,13 @@ import java.util.Optional;
  * Contains only core external-memory capabilities (no CLI seeding or benchmark utilities).
  */
 public interface MemoryEngine {
-    /** Append a new immutable bi-temporal memory event. */
-    MemoryEvent add(String content) throws IOException;
+    /** Append a new immutable bi-temporal memory event from plain text. */
+    default MemoryEvent add(String content) throws IOException {
+        return add(AddMemoryRequest.of(content));
+    }
+
+    /** Append a new immutable bi-temporal memory event with optional caller-supplied hints. */
+    MemoryEvent add(AddMemoryRequest request) throws IOException;
 
     /** Recall top-K relevant memories under token budget with correction promotion and abstention. */
     ContextPack selectContext(RecallRequest request) throws IOException;

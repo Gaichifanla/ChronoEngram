@@ -38,6 +38,16 @@ public final class JsonSchemaBuilder {
         return this;
     }
 
+    public JsonSchemaBuilder stringArrayField(String name, String description, boolean isRequired) {
+        ObjectNode field = properties.putObject(name);
+        field.put("type", "array").put("description", description);
+        field.putObject("items").put("type", "string");
+        if (isRequired) {
+            addRequired(name);
+        }
+        return this;
+    }
+
     public ObjectNode build() {
         return root;
     }

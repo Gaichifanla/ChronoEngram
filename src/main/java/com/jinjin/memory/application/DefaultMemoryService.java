@@ -1,6 +1,7 @@
 package com.jinjin.memory.application;
 
 import com.jinjin.memory.api.MemoryEngine;
+import com.jinjin.memory.domain.AddMemoryRequest;
 import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.MemoryLayer;
 import com.jinjin.memory.domain.MemoryNode;
@@ -113,19 +114,70 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
 
     @Override
     public MemoryEvent add(String content) throws IOException {
-        String cleaned = content.trim();
+        return add(AddMemoryRequest.of(content));
+    }
+
+    @Override
+    public MemoryEvent add(AddMemoryRequest request) throws IOException {
+        String cleaned = request.content();
         Instant learnedAt = Instant.now();
         MemoryEvent draft = enricher.enrich(
                 idGenerator.nextIdString(), cleaned, temporalParser.parse(cleaned, learnedAt), learnedAt
         );
-        MemoryEvent record = draft.withTopicKey(topicKeyResolver.resolve(draft));
+        String resolvedTopic = !request.topicKey().isBlank()
+                ? TextNormalizer.normalize(request.topicKey())
+                : topicKeyResolver.resolve(draft);
+        EventType resolvedType = request.eventType() != null ? request.eventType() : draft.eventType();
+        List<String> mergedEntities = mergeDistinct(draft.entities(), request.entities());
+        String resolvedSource = !request.source().isBlank() ? request.source() : draft.source();
+
+        MemoryEvent record = new MemoryEvent(
+                draft.id(),
+                resolvedTopic,
+                resolvedType,
+                draft.title(),
+                draft.content(),
+                draft.tags(),
+                mergedEntities,
+                draft.schemaLabel(),
+                draft.themeLabel(),
+                draft.conceptLabel(),
+                draft.embedding(),
+                draft.occurredTime(),
+                draft.learnedAt(),
+                resolvedSource,
+                draft.confidence(),
+                false
+        );
+
         Optional<MemoryEvent> previous = repository.findLatestByTopic(record.topicKey());
+        if (previous.isPresent() && isExactDuplicate(previous.get(), record)) {
+            return previous.get();
+        }
+
         repository.append(record);
         timelineIndexer.index(record, previous);
         indexer.index(record);
         recallEngine.invalidate();
         associativeMemory.learn(record);
         return record;
+    }
+
+    private static boolean isExactDuplicate(MemoryEvent existing, MemoryEvent incoming) {
+        return existing.eventType() == incoming.eventType()
+                && TextNormalizer.normalize(existing.content()).equals(TextNormalizer.normalize(incoming.content()));
+    }
+
+    private static List<String> mergeDistinct(List<String> first, List<String> second) {
+        if (second == null || second.isEmpty()) {
+            return first == null ? List.of() : first;
+        }
+        LinkedHashSet<String> merged = new LinkedHashSet<>();
+        if (first != null) {
+            merged.addAll(first);
+        }
+        merged.addAll(second);
+        return List.copyOf(merged);
     }
 
     @Override
