@@ -1,9 +1,11 @@
 package com.jinjin.memory.application;
 
+import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.MemoryLayer;
 import com.jinjin.memory.domain.MemoryNode;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.MemoryStats;
+import com.jinjin.memory.domain.RecallRequest;
 import com.jinjin.memory.domain.SearchResult;
 import com.jinjin.memory.domain.AssociativeRecallResult;
 import com.jinjin.memory.domain.AssociativeMemoryStats;
@@ -20,7 +22,9 @@ import com.jinjin.memory.infrastructure.associative.AssociativeMemoryEngine;
 import com.jinjin.memory.infrastructure.persistence.MemoryGraphRepository;
 import com.jinjin.memory.infrastructure.persistence.MemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.BenchmarkQuestionWriter;
+import com.jinjin.memory.infrastructure.persistence.postgres.PostgresMemoryRepository;
 import com.jinjin.memory.infrastructure.temporal.EventTemporalParser;
+import com.jinjin.memory.infrastructure.search.ContextPackSelector;
 import com.jinjin.memory.infrastructure.search.HierarchicalRecallEngine;
 import com.jinjin.memory.infrastructure.search.KeywordIndex;
 import com.jinjin.memory.infrastructure.search.SearchEngine;
@@ -68,6 +72,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
     private final AssociativeMemoryEngine associativeMemory;
     private final Path keywordIndexFile;
     private final AutoTagger fallbackTagger = new AutoTagger();
+    private final ContextPackSelector contextPackSelector = new ContextPackSelector();
     private final SnowflakeIdGenerator idGenerator;
 
     private KeywordIndex keywordIndex = new KeywordIndex(Map.of());
@@ -356,6 +361,106 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
         Optional<SemanticUnderstanding> understanding = semanticClient.flatMap(client -> client.understand(query, limit));
         List<MemoryEvent> records = list();
         return searchWithRecords(query, limit, records, understanding);
+    }
+
+    @Override
+    public ContextPack selectContext(RecallRequest request) throws IOException {
+        if (request == null || (request.cue().isBlank() && !request.hasTemporalFilter())) {
+            return ContextPack.empty(request == null ? "" : request.cue(),
+                    request == null ? RecallRequest.DEFAULT_MAX_TOKENS : request.maxTokens());
+        }
+        int candidateLimit = Math.max(request.topK() * 6, 30);
+        Optional<SemanticUnderstanding> understanding = request.cue().isBlank()
+                ? Optional.empty()
+                : semanticClient.flatMap(client -> client.understand(request.cue(), candidateLimit));
+
+        if (repository instanceof PostgresMemoryRepository pgRepo) {
+            return selectContextFromPostgres(request, pgRepo, candidateLimit, understanding);
+        }
+        return selectContextInMemory(request, candidateLimit, understanding);
+    }
+
+    private ContextPack selectContextFromPostgres(
+            RecallRequest request,
+            PostgresMemoryRepository pgRepo,
+            int candidateLimit,
+            Optional<SemanticUnderstanding> understanding
+    ) throws IOException {
+        Map<String, MemoryEvent> lexicalMap = new LinkedHashMap<>();
+        if (!request.cue().isBlank()) {
+            for (MemoryEvent event : pgRepo.searchByTrigram(request.cue(), candidateLimit)) {
+                lexicalMap.putIfAbsent(event.id(), event);
+            }
+            String normalizedCue = RecallQueryNormalizer.normalize(request.cue());
+            if (!normalizedCue.isBlank() && !normalizedCue.equals(request.cue())) {
+                for (MemoryEvent event : pgRepo.searchByTrigram(normalizedCue, candidateLimit)) {
+                    lexicalMap.putIfAbsent(event.id(), event);
+                }
+            }
+        }
+        List<MemoryEvent> lexicalRanked = new ArrayList<>(lexicalMap.values());
+
+        List<ContextPackSelector.VectorCandidate> vectorRanked = List.of();
+        if (understanding.isPresent() && !understanding.get().queryEmbedding().isEmpty()) {
+            vectorRanked = pgRepo.searchByVector(understanding.get().queryEmbedding(), candidateLimit).stream()
+                    .map(scored -> new ContextPackSelector.VectorCandidate(scored.event(), scored.similarity()))
+                    .toList();
+        }
+
+        List<MemoryEvent> temporalRanked = List.of();
+        if (request.hasTemporalFilter()) {
+            Instant from = request.occurredFrom() != null ? request.occurredFrom() : Instant.EPOCH;
+            Instant to = request.occurredTo() != null ? request.occurredTo() : Instant.now().plusSeconds(365L * 86400 * 100);
+            temporalRanked = pgRepo.findByOccurredRange(from, to, candidateLimit);
+        }
+
+        Set<String> topics = new LinkedHashSet<>();
+        lexicalRanked.forEach(event -> addIfPresent(topics, event.topicKey()));
+        vectorRanked.forEach(item -> addIfPresent(topics, item.event().topicKey()));
+        temporalRanked.forEach(event -> addIfPresent(topics, event.topicKey()));
+
+        Map<String, List<MemoryEvent>> topicTimelines = new LinkedHashMap<>();
+        for (String topic : topics) {
+            topicTimelines.put(topic, pgRepo.findByTopicKey(topic));
+        }
+
+        return contextPackSelector.select(request, lexicalRanked, vectorRanked, temporalRanked, topicTimelines);
+    }
+
+    private ContextPack selectContextInMemory(
+            RecallRequest request,
+            int candidateLimit,
+            Optional<SemanticUnderstanding> understanding
+    ) throws IOException {
+        List<MemoryEvent> all = list();
+        List<MemoryEvent> lexicalRanked = request.cue().isBlank()
+                ? List.of()
+                : searchWithRecords(request.cue(), candidateLimit, all, understanding).stream()
+                        .map(SearchResult::record)
+                        .toList();
+        List<MemoryEvent> temporalRanked = request.hasTemporalFilter()
+                ? all.stream()
+                        .filter(event -> request.occurredFrom() == null || !event.occurredTime().end().isBefore(request.occurredFrom()))
+                        .filter(event -> request.occurredTo() == null || !event.occurredTime().start().isAfter(request.occurredTo()))
+                        .limit(candidateLimit)
+                        .toList()
+                : List.of();
+
+        Set<String> topics = new LinkedHashSet<>();
+        lexicalRanked.forEach(event -> addIfPresent(topics, event.topicKey()));
+        temporalRanked.forEach(event -> addIfPresent(topics, event.topicKey()));
+
+        Map<String, List<MemoryEvent>> topicTimelines = all.stream()
+                .filter(event -> topics.contains(event.topicKey()))
+                .collect(Collectors.groupingBy(MemoryEvent::topicKey));
+
+        return contextPackSelector.select(request, lexicalRanked, List.of(), temporalRanked, topicTimelines);
+    }
+
+    private static void addIfPresent(Set<String> set, String value) {
+        if (value != null && !value.isBlank()) {
+            set.add(value);
+        }
     }
 
     private List<SearchResult> searchWithRecords(

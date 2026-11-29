@@ -3,6 +3,7 @@ package com.jinjin.memory.cli.command;
 public enum CommandType {
     ADD,
     SEARCH,
+    PACK,
     RECALL,
     TIMELINE,
     LIST,

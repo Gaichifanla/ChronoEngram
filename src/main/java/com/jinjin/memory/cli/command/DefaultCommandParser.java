@@ -21,6 +21,7 @@ public class DefaultCommandParser implements CommandParser {
         return switch (name.toLowerCase(Locale.ROOT)) {
             case "add" -> CommandType.ADD;
             case "search", "s" -> CommandType.SEARCH;
+            case "pack", "context", "p" -> CommandType.PACK;
             case "recall", "r" -> CommandType.RECALL;
             case "timeline", "time" -> CommandType.TIMELINE;
             case "list" -> CommandType.LIST;

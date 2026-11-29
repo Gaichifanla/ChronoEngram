@@ -9,6 +9,7 @@ public class HelpCommandExecutor implements CommandExecutor {
             可用命令：
               add 记忆内容                 保存一条记忆
               search 查询内容              用问题、陈述句或关键词搜索
+              pack 线索 [--k N --tokens M] 多路RRF召回并按Token预算打包 ContextPack（带纠错置顶）
               recall 回忆线索              用扩散激活进行联想回忆
               timeline 主题或事件关键词     按发生时间查看同主题事件链
               list                         列出所有记忆

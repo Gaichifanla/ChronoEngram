@@ -6,6 +6,7 @@ public class DefaultCommandValidator implements CommandValidator {
         return switch (command.type()) {
             case ADD -> requireArgument(command, "用法：add 你的记忆内容");
             case SEARCH -> requireArgument(command, "用法：search 你的问题、陈述句或关键词");
+            case PACK -> requireArgument(command, "用法：pack 查询线索 [--k 5] [--tokens 1500]");
             case RECALL -> requireArgument(command, "用法：recall 你的回忆线索");
             case TIMELINE -> requireArgument(command, "用法：timeline 主题或事件关键词");
             case SHOW -> requireArgument(command, "用法：show 记忆ID前缀");

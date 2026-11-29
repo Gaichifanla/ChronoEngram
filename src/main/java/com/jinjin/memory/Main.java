@@ -17,6 +17,7 @@ import com.jinjin.memory.cli.command.executor.AddMemoryCommandExecutor;
 import com.jinjin.memory.cli.command.executor.DeleteMemoryCommandExecutor;
 import com.jinjin.memory.cli.command.executor.HelpCommandExecutor;
 import com.jinjin.memory.cli.command.executor.ListMemoryCommandExecutor;
+import com.jinjin.memory.cli.command.executor.PackContextCommandExecutor;
 import com.jinjin.memory.cli.command.executor.SearchMemoryCommandExecutor;
 import com.jinjin.memory.cli.command.executor.SeedBasicKnowledgeCommandExecutor;
 import com.jinjin.memory.cli.command.executor.ShowMemoryCommandExecutor;
@@ -164,6 +165,7 @@ public class Main {
         DefaultCommandDispatcher dispatcher = new DefaultCommandDispatcher(List.of(
                 new AddMemoryCommandExecutor(commandService),
                 new SearchMemoryCommandExecutor(queryService),
+                new PackContextCommandExecutor(queryService),
                 new RecallMemoryCommandExecutor(queryService),
                 new TimelineCommandExecutor(queryService),
                 new ListMemoryCommandExecutor(queryService),

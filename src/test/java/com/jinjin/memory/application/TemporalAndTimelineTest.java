@@ -40,7 +40,7 @@ class TemporalAndTimelineTest {
         TopicKeyResolver resolver = new TopicKeyResolver();
         MemoryEvent first = sampleEvent("1", EventType.OBSERVATION, "张三上周一离职，我今天才知道。", Instant.parse("2026-11-29T01:00:00Z"));
         MemoryEvent confirm = sampleEvent("2", EventType.CONFIRMATION, "HR今天确认张三已经离职。", Instant.parse("2026-11-29T02:00:00Z"));
-        MemoryEvent correct = sampleEvent("3", EventType.CORRECTION, "更正：张三离职日期是2026年11月18日。", Instant.parse("2026-11-29T03:00:00Z"));
+        MemoryEvent correct = sampleEvent("3", EventType.CORRECTION, "更正：张三实际离职日期是2026年11月18日。", Instant.parse("2026-11-29T03:00:00Z"));
 
         String key1 = resolver.resolve(first);
         String key2 = resolver.resolve(confirm);

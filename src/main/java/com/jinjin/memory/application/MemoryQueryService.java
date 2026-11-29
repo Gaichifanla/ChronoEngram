@@ -1,7 +1,9 @@
 package com.jinjin.memory.application;
 
+import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.MemoryStats;
+import com.jinjin.memory.domain.RecallRequest;
 import com.jinjin.memory.domain.SearchResult;
 import com.jinjin.memory.domain.AssociativeRecallResult;
 import com.jinjin.memory.domain.TimelineEntry;
@@ -17,6 +19,8 @@ public interface MemoryQueryService {
     Optional<MemoryEvent> findByPrefix(String idPrefix) throws IOException;
 
     List<SearchResult> search(String query, int limit) throws IOException;
+
+    ContextPack selectContext(RecallRequest request) throws IOException;
 
     List<AssociativeRecallResult> recall(String query, int limit) throws IOException;
 
