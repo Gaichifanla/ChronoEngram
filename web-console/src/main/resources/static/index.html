@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChronoEngram · 时忆控制台</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #121933;
+      --panel-2: #182244;
+      --border: #27345f;
+      --text: #e6ecff;
+      --muted: #93a3cc;
+      --accent: #638cff;
+      --accent-hover: #7ca0ff;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #a78bfa;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+      background: radial-gradient(circle at top right, #162147 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.55;
+    }
+    .container { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 14px; margin-bottom: 22px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: linear-gradient(135deg, #638cff, #a78bfa);
+      display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #fff;
+      box-shadow: 0 6px 20px rgba(99, 140, 255, 0.35);
+    }
+    .brand h1 { font-size: 20px; font-weight: 700; letter-spacing: 0.2px; }
+    .brand p { font-size: 12px; color: var(--muted); }
+    .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pill {
+      font-size: 12px; padding: 5px 11px; border-radius: 999px;
+      background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.off { background: var(--amber); }
+
+    .stats-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px; margin-bottom: 22px;
+    }
+    .stat-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 15px 18px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .stat-value { font-size: 26px; font-weight: 700; letter-spacing: -0.5px; }
+    .stat-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    .tabs {
+      display: flex; gap: 8px; margin-bottom: 18px;
+      border-bottom: 1px solid var(--border); padding-bottom: 10px;
+    }
+    .tab {
+      background: transparent; border: 1px solid transparent; color: var(--muted);
+      padding: 8px 16px; border-radius: 9px; cursor: pointer; font-size: 14px; font-weight: 600;
+      transition: all 0.15s ease;
+    }
+    .tab:hover { color: var(--text); background: var(--panel); }
+    .tab.active {
+      background: var(--panel-2); color: #fff; border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(99, 140, 255, 0.25);
+    }
+    .panel-section { display: none; }
+    .panel-section.active { display: block; }
+
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 18px 20px; margin-bottom: 16px;
+    }
+    .card h2 { font-size: 15px; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; }
+    .two-col { display: grid; grid-template-columns: 380px 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; margin-top: 10px; }
+    label:first-child { margin-top: 0; }
+    input, textarea, select {
+      width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 12px; font-size: 13.5px; outline: none; font-family: inherit;
+    }
+    input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+    textarea { min-height: 86px; resize: vertical; }
+    .row { display: flex; gap: 10px; align-items: center; }
+    .row > * { flex: 1; }
+    button.btn {
+      background: var(--accent); color: #fff; border: none; border-radius: 8px;
+      padding: 9px 16px; font-size: 13.5px; font-weight: 600; cursor: pointer;
+      transition: background 0.15s ease; white-space: nowrap;
+    }
+    button.btn:hover { background: var(--accent-hover); }
+    button.btn-ghost {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      padding: 6px 11px; font-size: 12px; border-radius: 7px; cursor: pointer;
+    }
+    button.btn-ghost:hover { border-color: var(--accent); }
+    button.btn-danger {
+      background: rgba(248, 113, 113, 0.12); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.35);
+      padding: 4px 10px; font-size: 12px; border-radius: 7px; cursor: pointer;
+    }
+    button.btn-danger:hover { background: rgba(248, 113, 113, 0.24); }
+
+    .mem-item {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; margin-bottom: 10px;
+    }
+    .mem-item.correction { border-left: 3px solid var(--green); }
+    .mem-item.superseded { opacity: 0.78; border-left: 3px solid var(--amber); }
+    .mem-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .mem-content { font-size: 14.5px; margin-bottom: 8px; word-break: break-word; }
+    .mem-meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; }
+    .tag {
+      font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 6px;
+      background: rgba(99, 140, 255, 0.18); color: #9db8ff;
+    }
+    .tag.CORRECTION { background: rgba(52, 211, 153, 0.18); color: var(--green); }
+    .tag.UPDATE { background: rgba(167, 139, 250, 0.2); color: var(--purple); }
+    .tag.CONFIRMATION { background: rgba(99, 140, 255, 0.22); color: #93c5fd; }
+    .tag.topic-link { cursor: pointer; background: rgba(255, 255, 255, 0.08); color: var(--text); font-weight: 500; }
+    .tag.topic-link:hover { background: var(--accent); color: #fff; }
+    .warn-box {
+      margin-top: 8px; padding: 8px 11px; border-radius: 8px; font-size: 12.5px;
+      background: rgba(251, 191, 36, 0.12); border: 1px solid rgba(251, 191, 36, 0.35); color: #fde68a;
+    }
+    .reason-box { margin-top: 6px; font-size: 12px; color: var(--muted); }
+
+    .budget-bar-wrap { margin: 12px 0 16px; }
+    .budget-meta { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); margin-bottom: 6px; }
+    .budget-bar { height: 8px; background: var(--bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .budget-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.25s ease; }
+
+    .timeline-list { position: relative; padding-left: 24px; }
+    .timeline-list::before {
+      content: ""; position: absolute; left: 8px; top: 8px; bottom: 8px; width: 2px; background: var(--border);
+    }
+    .tl-node { position: relative; margin-bottom: 14px; }
+    .tl-node::before {
+      content: ""; position: absolute; left: -21px; top: 16px; width: 12px; height: 12px;
+      border-radius: 50%; background: var(--accent); border: 2px solid var(--bg);
+    }
+    .tl-node.CORRECTION::before { background: var(--green); }
+    .tl-node.UPDATE::before { background: var(--purple); }
+
+    .empty { text-align: center; padding: 28px; color: var(--muted); font-size: 13.5px; }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; background: #1e293b; color: #fff;
+      border: 1px solid var(--accent); padding: 10px 16px; border-radius: 10px;
+      font-size: 13px; box-shadow: 0 10px 30px rgba(0,0,0,0.4); display: none; z-index: 99;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="logo">CE</div>
+        <div>
+          <h1>ChronoEngram · 时忆控制台</h1>
+          <p>双时间不可变记忆库 · ContextPack 预算召回 · 认知演进时间轴</p>
+        </div>
+      </div>
+      <div class="badges">
+        <span class="pill" id="storageBadge">存储: 加载中...</span>
+        <span class="pill" id="nsBadge">namespace: -</span>
+        <span class="pill"><span class="dot" id="semanticDot"></span><span id="semanticLabel">语义侧车</span></span>
+        <button class="btn-ghost" onclick="refreshAll()">↻ 刷新</button>
+      </div>
+    </header>
+
+    <section class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">活跃记忆 (Active)</div>
+        <div class="stat-value" id="statActive">-</div>
+        <div class="stat-sub" id="statDeleted">已软删: -</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">含向量记忆 (pgvector)</div>
+        <div class="stat-value" id="statEmbed">-</div>
+        <div class="stat-sub">512 维 HNSW 索引</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">分层图节点 (Nodes)</div>
+        <div class="stat-value" id="statNodes">-</div>
+        <div class="stat-sub">Schema / Theme / Concept / Trace</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">分层图边 (Links)</div>
+        <div class="stat-value" id="statLinks">-</div>
+        <div class="stat-sub">关系与溯源边</div>
+      </div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="recall" onclick="switchTab('recall')">🔍 ContextPack 召回实验室</button>
+      <button class="tab" data-tab="manage" onclick="switchTab('manage')">✍️ 写入与最近记忆</button>
+      <button class="tab" data-tab="timeline" onclick="switchTab('timeline')">🕒 主题演进时间轴</button>
+    </nav>
+
+    <!-- Tab 1: Recall Playground -->
+    <section id="tab-recall" class="panel-section active">
+      <div class="card">
+        <h2>模拟大模型调用 memory_recall（ContextPack 预算打包）</h2>
+        <div class="row" style="margin-bottom: 10px;">
+          <input id="recallCue" placeholder="输入召回线索，例如：订单服务迁移计划和双写方案 / 张三离职" onkeydown="if(event.key==='Enter') runRecall()" />
+          <button class="btn" style="flex: 0 0 auto;" onclick="runRecall()">执行召回</button>
+        </div>
+        <div class="row">
+          <div>
+            <label>Top-K 上限：<strong id="topKVal">5</strong></label>
+            <input id="recallTopK" type="range" min="1" max="15" value="5" oninput="document.getElementById('topKVal').textContent=this.value" />
+          </div>
+          <div>
+            <label>Token 预算上限：<strong id="tokensVal">800</strong></label>
+            <input id="recallTokens" type="range" min="100" max="3000" step="50" value="800" oninput="document.getElementById('tokensVal').textContent=this.value" />
+          </div>
+        </div>
+      </div>
+      <div id="recallOutput"></div>
+    </section>
+
+    <!-- Tab 2: Add & Recent -->
+    <section id="tab-manage" class="panel-section">
+      <div class="two-col">
+        <div class="card">
+          <h2>写入新记忆事件</h2>
+          <label>自然语言内容 *</label>
+          <textarea id="addContent" placeholder="例如：张三上周一离职，我今天才知道。&#10;或者：更正：订单服务迁移推迟到2027年1月15日，改用CDC同步。"></textarea>
+          <label>主题 Key（可选，留空自动推断）</label>
+          <input id="addTopic" placeholder="例如：订单服务迁移" />
+          <div class="row">
+            <div>
+              <label>事件类型（可选）</label>
+              <select id="addType">
+                <option value="">自动识别</option>
+                <option value="OBSERVATION">OBSERVATION（初次观察）</option>
+                <option value="CONFIRMATION">CONFIRMATION（确认）</option>
+                <option value="CORRECTION">CORRECTION（更正）</option>
+                <option value="UPDATE">UPDATE（更新）</option>
+              </select>
+            </div>
+            <div>
+              <label>实体（逗号分隔，可选）</label>
+              <input id="addEntities" placeholder="订单服务, PostgreSQL" />
+            </div>
+          </div>
+          <div style="margin-top: 14px;">
+            <button class="btn" style="width: 100%;" onclick="addMemory()">写入记忆到数据库</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>最近活跃记忆</span>
+            <button class="btn-ghost" onclick="loadRecent()">刷新列表</button>
+          </h2>
+          <div id="recentList"><div class="empty">加载中...</div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Timeline -->
+    <section id="tab-timeline" class="panel-section">
+      <div class="card">
+        <h2>查看同一主题的认知演进时间轴</h2>
+        <div class="row">
+          <input id="timelineTopic" placeholder="输入主题关键词，例如：订单服务迁移 / 张三离职" onkeydown="if(event.key==='Enter') runTimeline()" />
+          <button class="btn" style="flex: 0 0 auto;" onclick="runTimeline()">查看时间轴</button>
+        </div>
+      </div>
+      <div id="timelineOutput"></div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => { el.style.display = 'none'; }, 2800);
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return '-';
+      const d = new Date(iso);
+      return isNaN(d) ? iso : d.toLocaleString('zh-CN', { hour12: false });
+    }
+
+    function esc(str) {
+      return String(str ?? '').replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+      document.querySelectorAll('.panel-section').forEach(s => s.classList.toggle('active', s.id === 'tab-' + name));
+      if (name === 'manage') loadRecent();
+    }
+
+    function jumpTimeline(topic) {
+      switchTab('timeline');
+      document.getElementById('timelineTopic').value = topic;
+      runTimeline();
+    }
+
+    async function loadStats() {
+      const res = await fetch('/api/stats');
+      const s = await res.json();
+      document.getElementById('storageBadge').textContent = '存储: ' + s.storageMode;
+      document.getElementById('nsBadge').textContent = 'namespace: ' + s.namespace;
+      const dot = document.getElementById('semanticDot');
+      dot.className = 'dot ' + (s.semanticServiceUp ? 'on' : 'off');
+      document.getElementById('semanticLabel').textContent = s.semanticServiceUp ? '语义侧车: 在线 (pgvector)' : '语义侧车: 离线 (纯词面)';
+      document.getElementById('statActive').textContent = s.activeEvents;
+      document.getElementById('statDeleted').textContent = '已软删: ' + s.deletedEvents;
+      document.getElementById('statEmbed').textContent = s.withEmbedding;
+      document.getElementById('statNodes').textContent = s.graphNodes;
+      document.getElementById('statLinks').textContent = s.graphLinks;
+    }
+
+    async function loadRecent() {
+      const box = document.getElementById('recentList');
+      const res = await fetch('/api/recent?limit=30');
+      const data = await res.json();
+      if (!data.memories || data.memories.length === 0) {
+        box.innerHTML = '<div class="empty">当前命名空间还没有记忆，在左侧写入第一条吧。</div>';
+        return;
+      }
+      box.innerHTML = data.memories.map(m => `
+        <div class="mem-item ${esc(m.eventType)}">
+          <div class="mem-head">
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <span class="tag ${esc(m.eventType)}">${esc(m.eventType)}</span>
+              ${m.topicKey ? `<span class="tag topic-link" onclick="jumpTimeline('${esc(m.topicKey)}')" title="点击查看主题时间轴"># ${esc(m.topicKey)}</span>` : ''}
+              <span style="font-size:11px;color:var(--muted);">ID: ${esc(m.eventId)}</span>
+            </div>
+            <button class="btn-danger" onclick="forgetMemory('${esc(m.eventId)}')">遗忘</button>
+          </div>
+          <div class="mem-content">${esc(m.content)}</div>
+          <div class="mem-meta">
+            <span>发生：${fmtTime(m.occurredStart)} (${esc(m.occurredPrecision)})</span>
+            <span>得知：${fmtTime(m.learnedAt)}</span>
+            <span>来源：${esc(m.source)}</span>
+            <span>向量：${m.hasEmbedding ? '✓' : '无'}</span>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    async function addMemory() {
+      const content = document.getElementById('addContent').value.trim();
+      if (!content) { showToast('请先输入记忆内容'); return; }
+      const topic = document.getElementById('addTopic').value.trim();
+      const eventType = document.getElementById('addType').value;
+      const entitiesRaw = document.getElementById('addEntities').value.trim();
+      const entities = entitiesRaw ? entitiesRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean) : [];
+
+      const res = await fetch('/api/memories', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content, topic, eventType, entities })
+      });
+      const data = await res.json();
+      if (!res.ok) { showToast('写入失败: ' + data.error); return; }
+      document.getElementById('addContent').value = '';
+      showToast('已保存 [' + data.eventType + '] topic=' + data.topicKey);
+      refreshAll();
+    }
+
+    async function forgetMemory(id) {
+      if (!confirm('确认软删除记忆 ' + id + ' 吗？')) return;
+      const res = await fetch('/api/memories/' + encodeURIComponent(id), { method: 'DELETE' });
+      const data = await res.json();
+      if (data.deleted) {
+        showToast('已软删除 ' + id);
+        refreshAll();
+      } else {
+        showToast('未找到可删除的记忆');
+      }
+    }
+
+    async function runRecall() {
+      const cue = document.getElementById('recallCue').value.trim();
+      if (!cue) { showToast('请输入召回线索'); return; }
+      const topK = Number(document.getElementById('recallTopK').value);
+      const maxTokens = Number(document.getElementById('recallTokens').value);
+      const res = await fetch('/api/recall', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cue, topK, maxTokens })
+      });
+      const pack = await res.json();
+      const out = document.getElementById('recallOutput');
+
+      if (pack.abstained || !pack.selectedMemories.length) {
+        out.innerHTML = `<div class="card"><div class="empty">🛡️ <strong>低证据拒答（Abstained = true）</strong><br/>当前记忆库中没有足够证据支撑「${esc(pack.cue)}」，已返回空 ContextPack（0 tokens），防止大模型产生幻觉。</div></div>`;
+        return;
+      }
+
+      const pct = Math.min(100, Math.round((pack.totalEstimatedTokens / pack.maxTokens) * 100));
+      out.innerHTML = `
+        <div class="card">
+          <h2>
+            <span>ContextPack 结果（命中 ${pack.selectedMemories.length} 条）</span>
+            <span class="pill">${pack.truncated ? '已按预算裁剪' : '未截断'}</span>
+          </h2>
+          <div class="budget-bar-wrap">
+            <div class="budget-meta">
+              <span>Token 预算消耗：<strong>${pack.totalEstimatedTokens}</strong> / ${pack.maxTokens} tokens (${pct}%)</span>
+              <span>线索：「${esc(pack.cue)}」</span>
+            </div>
+            <div class="budget-bar"><div class="budget-fill" style="width:${pct}%"></div></div>
+          </div>
+          ${pack.selectedMemories.map((m, idx) => `
+            <div class="mem-item ${m.superseded ? 'superseded' : (m.eventType === 'CORRECTION' ? 'correction' : '')}">
+              <div class="mem-head">
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  <strong>#${idx + 1}</strong>
+                  <span class="tag ${esc(m.eventType)}">${esc(m.eventType)}</span>
+                  ${m.topicKey ? `<span class="tag topic-link" onclick="jumpTimeline('${esc(m.topicKey)}')"># ${esc(m.topicKey)}</span>` : ''}
+                </div>
+                <span style="font-size:12px;color:var(--muted);">score=${m.score} · ~${m.estimatedTokens} tokens</span>
+              </div>
+              <div class="mem-content">${esc(m.originalContent)}</div>
+              <div class="mem-meta">
+                <span>发生：${fmtTime(m.occurredStart)}</span>
+                <span>得知：${fmtTime(m.learnedAt)}</span>
+                <span>置信度：${Number(m.confidence).toFixed(2)}</span>
+                <span>来源：${esc(m.source)}</span>
+              </div>
+              ${m.superseded ? `<div class="warn-box">⚠ 已被后续更正 [${esc(m.supersededByEventId)}]：${esc(m.latestCorrectionContent)}</div>` : ''}
+              <div class="reason-box">召回理由：${esc(m.matchReason)}</div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    async function runTimeline() {
+      const topic = document.getElementById('timelineTopic').value.trim();
+      if (!topic) { showToast('请输入主题关键词'); return; }
+      const res = await fetch('/api/timeline?topic=' + encodeURIComponent(topic));
+      const data = await res.json();
+      const out = document.getElementById('timelineOutput');
+      if (!data.entries || !data.entries.length) {
+        out.innerHTML = `<div class="card"><div class="empty">未找到与「${esc(topic)}」相关的时间轴记录。</div></div>`;
+        return;
+      }
+      out.innerHTML = `
+        <div class="card">
+          <h2>主题「${esc(data.topic)}」演进时间轴（共 ${data.count} 条事件）</h2>
+          <div class="timeline-list">
+            ${data.entries.map(e => `
+              <div class="tl-node ${esc(e.eventType)}">
+                <div class="mem-item ${e.eventType === 'CORRECTION' ? 'correction' : ''}">
+                  <div class="mem-head">
+                    <div style="display:flex;gap:8px;align-items:center;">
+                      <span class="tag ${esc(e.eventType)}">${esc(e.eventType)}</span>
+                      <span class="pill" style="padding:2px 8px;">关系: ${esc(e.relationToPrevious)}</span>
+                    </div>
+                    <span style="font-size:11px;color:var(--muted);">ID: ${esc(e.eventId)}</span>
+                  </div>
+                  <div class="mem-content">${esc(e.content)}</div>
+                  <div class="mem-meta">
+                    <span>发生时间：<strong>${fmtTime(e.occurredStart)}</strong></span>
+                    <span>得知时间：${fmtTime(e.learnedAt)}</span>
+                    <span>置信度：${Number(e.confidence).toFixed(2)}</span>
+                  </div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function refreshAll() {
+      loadStats();
+      loadRecent();
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>
