@@ -3,6 +3,8 @@ data/
 *.class
 .idea/
 application-local.properties
+node_modules/
+dist/
 
 # Python semantic sidecar
 semantic-service/.venv/

@@ -30,4 +30,11 @@ export CHRONO_WEB_PORT="${CHRONO_WEB_PORT:-8720}"
 export JINJIN_SEMANTIC_URL="${JINJIN_SEMANTIC_URL:-http://127.0.0.1:8710}"
 
 cd "${ROOT_DIR}"
+
+# Sync latest built static assets (e.g. Vite React+AntD build) into classpath
+if [[ -d "${SCRIPT_DIR}/src/main/resources/static" ]]; then
+  mkdir -p "${SCRIPT_DIR}/target/classes/static"
+  cp -R "${SCRIPT_DIR}/src/main/resources/static/." "${SCRIPT_DIR}/target/classes/static/"
+fi
+
 exec "${JAVA_BIN}" -Dfile.encoding=UTF-8 -cp "${CLASSPATH}" com.jinjin.memory.web.WebConsoleMain

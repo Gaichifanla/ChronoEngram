@@ -54,18 +54,38 @@ public final class MemoryHttpHandler {
             sendJson(exchange, 405, Map.of("error", "Method Not Allowed"));
             return;
         }
-        try (InputStream stream = getClass().getResourceAsStream("/static/index.html")) {
+        String reqPath = exchange.getRequestURI().getPath();
+        String resourcePath = (reqPath == null || reqPath.equals("/") || !reqPath.contains("."))
+                ? "/static/index.html"
+                : "/static" + reqPath;
+        if (resourcePath.contains("..")) {
+            sendText(exchange, 400, "text/plain; charset=utf-8", "Invalid path");
+            return;
+        }
+        try (InputStream stream = getClass().getResourceAsStream(resourcePath)) {
             if (stream == null) {
-                sendText(exchange, 404, "text/plain; charset=utf-8", "index.html not found");
+                sendText(exchange, 404, "text/plain; charset=utf-8", "Asset not found: " + reqPath);
                 return;
             }
             byte[] bytes = stream.readAllBytes();
-            exchange.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
+            exchange.getResponseHeaders().set("Content-Type", contentTypeFor(resourcePath));
             exchange.sendResponseHeaders(200, bytes.length);
             try (OutputStream out = exchange.getResponseBody()) {
                 out.write(bytes);
             }
         }
+    }
+
+    private static String contentTypeFor(String path) {
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".html")) return "text/html; charset=utf-8";
+        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript; charset=utf-8";
+        if (lower.endsWith(".css")) return "text/css; charset=utf-8";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".ico")) return "image/x-icon";
+        return "application/octet-stream";
     }
 
     public void handleApi(HttpExchange exchange) throws IOException {

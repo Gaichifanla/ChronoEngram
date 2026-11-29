@@ -1,22 +1,30 @@
 # ChronoEngram Web Console
 
-独立解耦的图形化记忆控制台模块，基于 JDK 21 内置 `HttpServer` + 虚拟线程 + 零前端构建依赖的单页 UI。
+独立解耦的图形化记忆数据库浏览器，包含：
+- **后端**：JDK 21 内置 `HttpServer` + 虚拟线程 + 纯净 `MemoryEngine` REST API
+- **前端（`frontend/`）**：React 18 + TypeScript + Vite + **Ant Design 5**（亮色/暗色主题切换、Tree 数据库导航、Descriptions 记录详情、Drawer 侧边写入、SVG 时序指针画布、Recall 实验室、DBeaver 风格命令查询台）
 
-## 功能
-- **状态总览**：实时查看活跃记忆数、已软删数、含向量数、分层图节点/边数、语义侧车在线状态与当前 PG `namespace`。
-- **ContextPack 召回实验室**：滑动调节 `Top-K` 与 `maxTokens` 预算，实时查看 Token 消耗进度条、低证据拒答、`CORRECTION` 置顶与旧记录 `superseded` 警示。
-- **写入与最近记忆流**：支持自然语言 + 可选 `topic / eventType / entities` 写入，以及一键软删除（遗忘）。
-- **主题演进时间轴**：可视化查看同一主题的双时间（发生时间 vs 得知时间）认知演变链路。
-
-## 启动
+## 构建并启用 Ant Design 5 React 前端
 
 ```bash
+# 如未安装 Node.js：
+brew install node
+
+# 安装依赖并打包到 Java 静态资源目录
+cd /Users/lcx/IdeaProjects/jinjin1/web-console/frontend
+npm install
+npm run build
+```
+
+然后启动控制台（会自动加载打包好的 React + Ant Design 前端）：
+
+```bash
+cd /Users/lcx/IdeaProjects/jinjin1
 ./web-console/run-web.sh
-# 然后在浏览器打开 http://127.0.0.1:8720
+# 打开 http://127.0.0.1:8720
 ```
 
-如需切换查看某个测试命名空间（例如 `eval-session-2`）：
+## 前端热更新开发模式
 
-```bash
-CHRONO_NAMESPACE=eval-session-2 ./web-console/run-web.sh
-```
+1. 终端 1 启动 Java API 后端：`./web-console/run-web.sh`（监听 `127.0.0.1:8720`）
+2. 终端 2 启动 Vite 开发服务器：`cd web-console/frontend && npm run dev`（监听 `http://localhost:5173`，自动代理 `/api` 到 8720）
