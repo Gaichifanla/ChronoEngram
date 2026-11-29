@@ -5,6 +5,7 @@ import com.jinjin.memory.domain.MemoryStats;
 import com.jinjin.memory.domain.SearchResult;
 import com.jinjin.memory.domain.AssociativeRecallResult;
 import com.jinjin.memory.domain.TimelineEntry;
+import com.jinjin.memory.domain.BenchmarkReport;
 
 import java.io.IOException;
 import java.util.List;
@@ -20,6 +21,8 @@ public interface MemoryQueryService {
     List<AssociativeRecallResult> recall(String query, int limit) throws IOException;
 
     List<TimelineEntry> timeline(String query) throws IOException;
+
+    BenchmarkReport benchmarkLife() throws IOException;
 
     MemoryStats stats() throws IOException;
 }

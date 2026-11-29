@@ -21,15 +21,21 @@ import java.util.Optional;
  */
 public class HierarchicalRecallEngine {
     private static final int MAX_EXPAND_NODES = 24;
+    private static final double MIN_TRACE_CUE_SCORE = 12.0;
 
     private final MemoryGraphRepository graphRepository;
+    private volatile GraphSnapshot cachedSnapshot;
 
     public HierarchicalRecallEngine(MemoryGraphRepository graphRepository) {
         this.graphRepository = graphRepository;
     }
 
     public boolean hasGraph() throws IOException {
-        return !graphRepository.loadNodes().isEmpty();
+        return !snapshot().nodes().isEmpty();
+    }
+
+    public void invalidate() {
+        cachedSnapshot = null;
     }
 
     public List<SearchResult> recall(
@@ -38,24 +44,25 @@ public class HierarchicalRecallEngine {
             int limit,
             Optional<SemanticUnderstanding> understanding
     ) throws IOException {
-        List<MemoryNode> nodes = graphRepository.loadNodes();
+        GraphSnapshot snapshot = snapshot();
+        List<MemoryNode> nodes = snapshot.nodes();
         if (nodes.isEmpty()) {
             return List.of();
         }
-
-        GraphIndex graph = new GraphIndex(nodes, graphRepository.loadLinks());
+        GraphIndex graph = snapshot.graph();
         Map<String, MemoryEvent> recordsById = new LinkedHashMap<>();
         for (MemoryEvent record : records) {
             recordsById.put(record.id(), record);
         }
 
         QueryTerms terms = QueryTerms.from(query);
+        SearchQueryProfile profile = SearchQueryProfile.of(query);
         List<ScoredNode> scoredNodes = new ArrayList<>();
         for (MemoryNode node : nodes) {
             if (node.layer() == MemoryLayer.TRACE) {
                 continue;
             }
-            double score = scoreNode(node, terms, understanding);
+            double score = scoreNode(node, terms, profile, understanding);
             if (score > 0) {
                 scoredNodes.add(new ScoredNode(node, score));
             }
@@ -69,13 +76,18 @@ public class HierarchicalRecallEngine {
                 break;
             }
             expanded++;
-            for (MemoryNode trace : expandToTraces(graph, scored.node())) {
+            for (MemoryNode trace : graph.tracesFor(scored.node())) {
                 MemoryEvent record = recordsById.get(trace.id());
                 if (record == null) {
                     continue;
                 }
+                double cueScore = profile.traceScore(record);
+                if (cueScore < MIN_TRACE_CUE_SCORE) {
+                    continue;
+                }
                 List<String> path = graph.recallPath(trace);
-                double traceScore = scored.score() + layerBoost(trace.layer()) + path.size() * 0.4;
+                double traceScore = scored.score() + cueScore
+                        + layerBoost(trace.layer()) + path.size() * 0.4;
                 String reason = "分层召回：" + String.join(" -> ", path);
                 SearchResult candidate = new SearchResult(
                         record,
@@ -90,51 +102,14 @@ public class HierarchicalRecallEngine {
 
         return hits.values().stream()
                 .sorted(Comparator.comparingDouble(SearchResult::score).reversed())
+                .filter(result -> profile.hasSufficientEvidence(result.record()))
                 .limit(limit)
                 .toList();
     }
 
-    private List<MemoryNode> expandToTraces(GraphIndex graph, MemoryNode node) {
-        return switch (node.layer()) {
-            case TRACE -> List.of(node);
-            case CONCEPT -> graph.tracesFor(node);
-            case THEME -> {
-                List<MemoryNode> traces = new ArrayList<>();
-                for (MemoryNode concept : graph.children(node)) {
-                    traces.addAll(graph.tracesFor(concept));
-                }
-                yield traces;
-            }
-            case SCHEMA -> {
-                List<MemoryNode> traces = new ArrayList<>();
-                for (MemoryNode theme : graph.children(node)) {
-                    for (MemoryNode concept : graph.children(theme)) {
-                        traces.addAll(graph.tracesFor(concept));
-                    }
-                }
-                yield traces;
-            }
-            default -> List.of();
-        };
-    }
-
-    private double scoreNode(MemoryNode node, QueryTerms terms, Optional<SemanticUnderstanding> understanding) {
-        double score = 0;
-        String label = TextNormalizer.normalize(node.label());
-        String summary = TextNormalizer.normalize(node.summary());
-        String normalizedQuery = TextNormalizer.normalize(terms.original());
-
-        if (!normalizedQuery.isBlank() && (label.contains(normalizedQuery) || summary.contains(normalizedQuery))) {
-            score += 6;
-        }
-        for (String term : terms.terms()) {
-            if (label.contains(term) || summary.contains(term)) {
-                score += 3;
-            }
-            if (node.keywords().stream().map(TextNormalizer::normalize).anyMatch(k -> k.contains(term))) {
-                score += 2;
-            }
-        }
+    private double scoreNode(MemoryNode node, QueryTerms terms, SearchQueryProfile profile,
+                             Optional<SemanticUnderstanding> understanding) {
+        double score = profile.nodeScore(node.label(), node.summary());
 
         if (understanding.isPresent()) {
             SemanticUnderstanding ctx = understanding.get();
@@ -180,5 +155,26 @@ public class HierarchicalRecallEngine {
     }
 
     private record ScoredNode(MemoryNode node, double score) {
+    }
+
+    private GraphSnapshot snapshot() throws IOException {
+        GraphSnapshot current = cachedSnapshot;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            if (cachedSnapshot == null) {
+                List<MemoryNode> allNodes = graphRepository.loadNodes();
+                GraphIndex graph = new GraphIndex(allNodes, graphRepository.loadLinks());
+                List<MemoryNode> recallNodes = allNodes.stream()
+                        .filter(node -> node.layer() == MemoryLayer.CONCEPT)
+                        .toList();
+                cachedSnapshot = new GraphSnapshot(recallNodes, graph);
+            }
+            return cachedSnapshot;
+        }
+    }
+
+    private record GraphSnapshot(List<MemoryNode> nodes, GraphIndex graph) {
     }
 }

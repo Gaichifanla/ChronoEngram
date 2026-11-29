@@ -1,22 +1,30 @@
 # 记忆数据库架构规划
 
 > 时间与事实模型已升级为不可变 `MemoryEvent` 双时间事件流。本文早期示例中的 `MemoryRecord.createdAt` 仅保留为历史设计记录，当前实现以 [temporal-event-model.md](temporal-event-model.md) 为准。
+>
+> 产品边界以 [产品定位与系统边界](product-scope.md) 为准：本系统输出 Top-K 记忆上下文，不生成答案，也不进行事实推理。
 
 ## 1. 产品目标
 
-构建一个“输入一句话，就能找回想要的数据”的记忆数据库。用户输入可以是：
+构建一个面向上下文选择的记忆数据库，核心研究问题是：
+
+> 如何从一个不断增长、带时间和关系的 Memory Graph 中，找到最值得进入上下文窗口的 K 条记忆？
+
+用户输入是一条回忆线索，可以是：
 
 - 问题：例如“上次说的服务器部署密码相关信息在哪里？”
 - 陈述句：例如“我记得有一个关于客户 A 续费风险的记录”
 - 关键词：例如“客户 A 续费”
 
-系统需要理解用户意图，从历史记忆中召回相关内容，并给出可追溯、可解释、可继续追问的结果。
+系统只把输入转换为检索线索，从历史记忆中召回、去重和排序，返回可追溯、可解释的记忆集合。问题句不是要求系统回答，而是召回线索的一种表达形式。
 
 ## 2. 核心原则
 
 - 自然语言优先：用户不需要学习查询语法。
 - 多路召回：关键词检索、语义检索、结构化过滤共同工作。
-- 结果可追溯：每条回答都能回到原始记忆片段。
+- 结果可追溯：每条候选都能回到原始记忆事件。
+- 预算优先：返回结果同时受 Top-K 和上下文 token budget 约束。
+- 检索不推理：关系遍历用于发现已有记忆，不根据多条记忆推导新事实。
 - 记忆可演进：后续支持补充、合并、纠错、遗忘。
 - 本地优先起步：先做一个可运行的最小闭环，再扩展到服务化和多端。
 - 自动标注优先：标签、实体、主题应由系统自动生成，用户只负责可选纠错。
@@ -52,13 +60,14 @@
 张三之前担心什么？
 ```
 
-系统返回：
+系统返回一个记忆上下文包：
 
 - 命中的记忆摘要
 - 原始内容
 - 相关时间和标签
 - 匹配原因
-- 后续操作入口：追问、编辑、删除、标记重要
+- 回忆路径、来源和置信度
+- 可选操作：编辑、删除、标记重要
 
 ## 4. 总体架构
 
@@ -71,9 +80,9 @@
   v
 应用服务层
   |-- 记忆写入服务
-  |-- 查询理解服务
+  |-- 线索解析服务
   |-- 检索编排服务
-  |-- 回答生成服务
+  |-- 上下文选择服务
   |
   v
 领域层
@@ -129,14 +138,16 @@ MemoryRecord updateMemory(UpdateMemoryCommand command);
 void deleteMemory(MemoryId id);
 ```
 
-### 5.2 查询理解服务
+### 5.2 线索解析服务
 
 职责：
 
-- 判断输入类型：问题、陈述句、关键词、命令。
-- 提取查询意图：查找事实、查找时间、查找人、查找任务、查找来源。
+- 识别问题、陈述句和关键词中的检索线索。
+- 提取时间、人、地点、主题、事件类型和关系提示。
 - 提取过滤条件：时间范围、标签、实体、重要程度。
 - 改写查询：生成适合关键词检索和语义检索的多个查询版本。
+
+边界：线索解析不得生成答案、补齐缺失事实或推导数据库中不存在的关系。
 
 示例：
 
@@ -168,27 +179,33 @@ void deleteMemory(MemoryId id);
 - hybrid search：关键词分数 + 向量相似度 + 时间衰减 + 重要程度。
 - rerank：用模型对候选结果重新排序。
 
-### 5.4 回答生成服务
+### 5.4 上下文选择服务
 
 职责：
 
-- 把检索结果组织为自然语言回答。
-- 保留来源引用。
-- 当置信度不足时，不强行编造答案，而是展示候选记忆。
-- 支持追问上下文。
+- 在候选集中选择最多 K 条记忆。
+- 同时满足可选的 token budget。
+- 抑制重复记录，保证结果具有必要的主题和时间多样性。
+- 保留原文、来源、双时间、分数和回忆路径。
+- 证据不足时返回空集合，不用弱相关记录填满 K。
 
-回答形态：
+输出形态：
 
 ```text
-我找到了 2 条相关记忆：
-
-1. 张三合同付款周期风险
-   原文：...
-   时间：2026-05-22
-   匹配原因：同时命中“张三”“合同”“付款周期”。
-
-综合来看，张三主要担心付款周期太长。
+ContextPack
+  query: 张三之前担心什么？
+  budget: K=5, maxTokens=2000
+  memories:
+    - eventId: ...
+      originalContent: ...
+      occurredAt: ...
+      learnedAt: ...
+      score: ...
+      recallPath: ...
+      matchReason: ...
 ```
+
+`ContextPack` 到此为止。是否基于这些记忆回答问题，由上层应用决定。
 
 ### 5.5 自动标注服务
 
@@ -304,17 +321,28 @@ entities: List<String>
 searchMode: HYBRID | KEYWORD | SEMANTIC
 ```
 
-### 6.7 SearchResult
+### 6.7 ContextPack 与内部 SearchResult
 
 ```text
-memoryId: Snowflake ID
-chunkId: Snowflake ID?
-title: String
-snippet: String
-score: Double
-matchReason: String
-metadata: Map<String, Object>
+ContextPack:
+  cue: String
+  selectedMemories: List<SelectedMemory>
+  totalEstimatedTokens: Integer
+  truncated: Boolean
+
+SelectedMemory:
+  memoryId: Snowflake ID
+  originalContent: String
+  occurredTime: TemporalRange
+  learnedAt: Instant
+  source: String
+  score: Double
+  matchReason: String
+  recallPath: List<Snowflake ID>
+  estimatedTokens: Integer
 ```
+
+`SearchResult` 可以继续作为关键词、图、向量和联想召回器之间的内部候选结构；应用层对外返回经过预算选择后的 `ContextPack`。
 
 ## 7. 检索策略
 
@@ -789,8 +817,9 @@ DELETE /api/memories/{id}
   -> 生成语义查询向量
   -> 执行多路召回
   -> 合并、去重、重排序
-  -> 生成摘要和匹配解释
-  -> 返回结果
+  -> 按 K / token budget 做去重、多样化和重排序
+  -> 附加原文、来源、时间、路径和匹配解释
+  -> 返回 ContextPack
 ```
 
 ## 13. 风险与决策点
@@ -813,7 +842,7 @@ DELETE /api/memories/{id}
 
 - 展示匹配原因和原文片段。
 - 设置最低分阈值。
-- 当置信度低时返回候选，不生成确定答案。
+- 当证据低于门槛时返回空集合，不用弱候选填满 K。
 
 ### 13.3 隐私与安全
 
@@ -877,17 +906,19 @@ DELETE /api/memories/{id}
 - 查询和原文用词不一致时仍能召回。
 - 搜索结果排序明显优于纯关键词。
 
-### Milestone 4：回答与追问
+### Milestone 4：上下文选择与记忆生命周期
 
-- 基于检索结果生成自然语言回答。
-- 支持来源引用。
-- 支持多轮追问。
-- 支持“这个不对”“记住这个修正”等反馈。
+- 引入 K 和 token 双预算。
+- 实现去重、多样性和时间覆盖约束。
+- 支持巩固、强化、衰减和纠错事件。
+- 输出稳定的 `ContextPack` 接口。
 
 验收标准：
 
-- 系统能回答“谁、何时、为什么、之前说过什么”类问题。
-- 回答不确定时能显示候选而不是编造。
+- 增长数据集上的 Precision@K、Recall@K、NDCG 和延迟可重复测量。
+- 无充分证据时返回空集合。
+- 每条结果都能追溯原始事件和召回路径。
+- 不生成答案或数据库中不存在的新事实。
 
 ## 15. 下一步建议
 

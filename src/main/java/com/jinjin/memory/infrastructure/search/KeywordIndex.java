@@ -8,7 +8,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.util.HashSet;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -19,6 +22,7 @@ import java.util.Set;
  * 轻量倒排索引：reindex 时构建，search 时先收窄候选记忆 ID。
  */
 public class KeywordIndex {
+    private static final int MAX_POSTINGS_PER_TERM = 5_000;
     private final Map<String, Set<String>> inverted;
 
     public KeywordIndex(Map<String, Set<String>> inverted) {
@@ -27,6 +31,7 @@ public class KeywordIndex {
 
     public static KeywordIndex build(List<MemoryEvent> records) {
         Map<String, Set<String>> inverted = new LinkedHashMap<>();
+        Set<String> saturatedTerms = new HashSet<>();
         for (MemoryEvent record : records) {
             if (record.deleted()) {
                 continue;
@@ -34,6 +39,7 @@ public class KeywordIndex {
             LinkedHashSet<String> terms = new LinkedHashSet<>();
             terms.addAll(QueryTerms.from(record.title()).terms());
             terms.addAll(QueryTerms.from(record.content()).terms());
+            terms.addAll(QueryTerms.from(record.topicKey()).terms());
             for (String tag : record.tags()) {
                 terms.add(TextNormalizer.normalize(tag));
             }
@@ -50,10 +56,15 @@ public class KeywordIndex {
                 terms.add(TextNormalizer.normalize(record.conceptLabel()));
             }
             for (String term : terms) {
-                if (term.length() < 2) {
+                if (term.length() < 2 || saturatedTerms.contains(term)) {
                     continue;
                 }
-                inverted.computeIfAbsent(term, ignored -> new HashSet<>()).add(record.id());
+                Set<String> postings = inverted.computeIfAbsent(term, ignored -> new HashSet<>());
+                postings.add(record.id());
+                if (postings.size() > MAX_POSTINGS_PER_TERM) {
+                    inverted.remove(term);
+                    saturatedTerms.add(term);
+                }
             }
         }
         return new KeywordIndex(inverted);
@@ -62,13 +73,17 @@ public class KeywordIndex {
     public Set<String> candidateIds(String query, int maxIds) {
         QueryTerms terms = QueryTerms.from(query);
         Set<String> ids = new LinkedHashSet<>();
-        for (String term : terms.terms()) {
-            Set<String> hit = inverted.get(term);
-            if (hit != null) {
-                ids.addAll(hit);
-            }
-            if (ids.size() >= maxIds) {
-                return ids;
+        List<Set<String>> postings = terms.terms().stream()
+                .map(inverted::get)
+                .filter(java.util.Objects::nonNull)
+                .sorted(Comparator.comparingInt(Set::size))
+                .toList();
+        for (Set<String> posting : postings) {
+            for (String id : posting) {
+                ids.add(id);
+                if (ids.size() >= maxIds) {
+                    return ids;
+                }
             }
         }
         return ids;
@@ -87,16 +102,16 @@ public class KeywordIndex {
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        StringBuilder builder = new StringBuilder();
-        for (Map.Entry<String, Set<String>> entry : inverted.entrySet()) {
-            builder.append("{\"term\":\"")
-                    .append(Json.escape(entry.getKey()))
-                    .append("\",\"ids\":")
-                    .append(Json.writeArray(List.copyOf(entry.getValue())))
-                    .append("}")
-                    .append(System.lineSeparator());
+        try (BufferedWriter writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
+            for (Map.Entry<String, Set<String>> entry : inverted.entrySet()) {
+                writer.write("{\"term\":\"");
+                writer.write(Json.escape(entry.getKey()));
+                writer.write("\",\"ids\":");
+                writer.write(Json.writeArray(List.copyOf(entry.getValue())));
+                writer.write("}");
+                writer.newLine();
+            }
         }
-        Files.writeString(file, builder.toString(), StandardCharsets.UTF_8);
     }
 
     public static KeywordIndex load(Path file) throws IOException {
@@ -104,13 +119,16 @@ public class KeywordIndex {
             return new KeywordIndex(Map.of());
         }
         Map<String, Set<String>> inverted = new LinkedHashMap<>();
-        for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
-            if (line.isBlank()) {
-                continue;
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                String term = Json.readString(line, "term");
+                List<String> ids = Json.readArray(line, "ids");
+                inverted.put(term, new HashSet<>(ids));
             }
-            String term = Json.readString(line, "term");
-            List<String> ids = Json.readArray(line, "ids");
-            inverted.put(term, new HashSet<>(ids));
         }
         return new KeywordIndex(inverted);
     }

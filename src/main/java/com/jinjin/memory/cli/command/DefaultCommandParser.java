@@ -27,10 +27,14 @@ public class DefaultCommandParser implements CommandParser {
             case "show" -> CommandType.SHOW;
             case "delete", "del" -> CommandType.DELETE;
             case "seed" -> CommandType.SEED;
+            case "seed-life" -> CommandType.SEED_LIFE;
+            case "seed-life-story" -> CommandType.SEED_LIFE_STORY;
             case "reindex" -> CommandType.REINDEX;
+            case "reindex-keywords" -> CommandType.REINDEX_KEYWORDS;
             case "relearn", "rebuild-associative" -> CommandType.REBUILD_ASSOCIATIVE;
             case "embed" -> CommandType.EMBED;
             case "stats" -> CommandType.STATS;
+            case "benchmark-life" -> CommandType.BENCHMARK_LIFE;
             case "help", "-h", "--help" -> CommandType.HELP;
             case "exit", "quit" -> CommandType.EXIT;
             default -> CommandType.UNKNOWN;

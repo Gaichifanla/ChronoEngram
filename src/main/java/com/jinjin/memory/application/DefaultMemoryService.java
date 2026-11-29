@@ -12,14 +12,21 @@ import com.jinjin.memory.domain.TimelineEntry;
 import com.jinjin.memory.domain.EventType;
 import com.jinjin.memory.domain.TemporalPrecision;
 import com.jinjin.memory.domain.TemporalRange;
+import com.jinjin.memory.domain.LifeSeedResult;
+import com.jinjin.memory.domain.BenchmarkQuestion;
+import com.jinjin.memory.domain.BenchmarkReport;
+import com.jinjin.memory.domain.BenchmarkCategoryResult;
 import com.jinjin.memory.infrastructure.associative.AssociativeMemoryEngine;
 import com.jinjin.memory.infrastructure.persistence.MemoryGraphRepository;
 import com.jinjin.memory.infrastructure.persistence.MemoryRepository;
+import com.jinjin.memory.infrastructure.persistence.BenchmarkQuestionWriter;
 import com.jinjin.memory.infrastructure.temporal.EventTemporalParser;
 import com.jinjin.memory.infrastructure.search.HierarchicalRecallEngine;
 import com.jinjin.memory.infrastructure.search.KeywordIndex;
 import com.jinjin.memory.infrastructure.search.SearchEngine;
 import com.jinjin.memory.infrastructure.search.SearchMerger;
+import com.jinjin.memory.infrastructure.search.RecallQueryNormalizer;
+import com.jinjin.memory.infrastructure.search.SearchResultDeduplicator;
 import com.jinjin.memory.infrastructure.semantic.EmbedItem;
 import com.jinjin.memory.infrastructure.semantic.SemanticEnricher;
 import com.jinjin.memory.infrastructure.semantic.SemanticServiceClient;
@@ -40,6 +47,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.LinkedHashMap;
 
 public class DefaultMemoryService implements MemoryCommandService, MemoryQueryService {
     private static final int EMBED_BATCH_SIZE = 32;
@@ -52,6 +60,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
     private final MemoryTimelineIndexer timelineIndexer;
     private final EventTemporalParser temporalParser;
     private final TopicKeyResolver topicKeyResolver;
+    private final BenchmarkQuestionWriter benchmarkQuestionWriter;
     private final SemanticEnricher enricher;
     private final Optional<SemanticServiceClient> semanticClient;
     private final SearchEngine searchEngine;
@@ -70,6 +79,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
             MemoryTimelineIndexer timelineIndexer,
             EventTemporalParser temporalParser,
             TopicKeyResolver topicKeyResolver,
+            BenchmarkQuestionWriter benchmarkQuestionWriter,
             SemanticEnricher enricher,
             Optional<SemanticServiceClient> semanticClient,
             SearchEngine searchEngine,
@@ -83,6 +93,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
         this.timelineIndexer = timelineIndexer;
         this.temporalParser = temporalParser;
         this.topicKeyResolver = topicKeyResolver;
+        this.benchmarkQuestionWriter = benchmarkQuestionWriter;
         this.enricher = enricher;
         this.semanticClient = semanticClient;
         this.searchEngine = searchEngine;
@@ -101,10 +112,11 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
                 idGenerator.nextIdString(), cleaned, temporalParser.parse(cleaned, learnedAt), learnedAt
         );
         MemoryEvent record = draft.withTopicKey(topicKeyResolver.resolve(draft));
-        List<MemoryEvent> existing = list();
+        Optional<MemoryEvent> previous = repository.findLatestByTopic(record.topicKey());
         repository.append(record);
-        timelineIndexer.index(record, existing);
+        timelineIndexer.index(record, previous);
         indexer.index(record);
+        recallEngine.invalidate();
         associativeMemory.learn(record);
         return record;
     }
@@ -117,9 +129,63 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
         }
         repository.appendAll(records);
         indexer.index(records);
+        recallEngine.invalidate();
         associativeMemory.learn(records);
         refreshKeywordIndex();
         return records.size();
+    }
+
+    @Override
+    public LifeSeedResult seedLifeMemories(int count) throws IOException {
+        boolean alreadySeeded = repository.load().stream()
+                .anyMatch(event -> event.source().startsWith("seed-life"));
+        if (alreadySeeded) {
+            throw new IllegalStateException("人生数据集已经灌入；为避免重复，本命令不会再次写入。");
+        }
+
+        System.out.printf("正在生成国内人生记忆数据集，共 %d 条...%n", count);
+        GeneratedLifeDataset dataset = new LifeMemoryDatasetGenerator(idGenerator).generate(count);
+        benchmarkQuestionWriter.write(dataset.questions());
+
+        System.out.println("正在写入原始事件...");
+        repository.appendAll(dataset.events());
+
+        System.out.println("正在增量构建分层图...");
+        indexer.index(dataset.events());
+        recallEngine.invalidate();
+
+        System.out.println("正在训练联想记忆网络...");
+        associativeMemory.learn(dataset.events());
+
+        System.out.println("正在重建主题时间轴...");
+        timelineIndexer.rebuild(list());
+
+        System.out.println("正在刷新关键词索引...");
+        refreshKeywordIndex();
+
+        return new LifeSeedResult(
+                dataset.events().size(),
+                dataset.questions().size(),
+                benchmarkQuestionWriter.file().toString()
+        );
+    }
+
+    @Override
+    public int seedCanonicalLifeStory() throws IOException {
+        boolean alreadySeeded = repository.load().stream()
+                .anyMatch(event -> event.source().equals("seed-life-story"));
+        if (alreadySeeded) {
+            throw new IllegalStateException("陈明人生主时间线已经写入；本命令不会重复写入。");
+        }
+
+        List<MemoryEvent> events = new CanonicalLifeStoryGenerator(idGenerator).generate();
+        repository.appendAll(events);
+        indexer.index(events);
+        recallEngine.invalidate();
+        associativeMemory.learn(events);
+        timelineIndexer.rebuild(list());
+        refreshKeywordIndex();
+        return events.size();
     }
 
     @Override
@@ -134,6 +200,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
                 System.out.printf("  建图进度 %d / %d%n", done, all);
             }
         });
+        recallEngine.invalidate();
 
         System.out.println("正在重建主题时间轴...");
         int timelineRelations = timelineIndexer.rebuild(records);
@@ -151,6 +218,18 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
                 keywordIndex.termCount(),
                 elapsed / 1000.0
         );
+        return records.size();
+    }
+
+    @Override
+    public int reindexKeywords() throws IOException {
+        List<MemoryEvent> records = list();
+        System.out.printf("开始重建关键词索引，共 %d 条记忆...%n", records.size());
+        long started = System.currentTimeMillis();
+        keywordIndex = KeywordIndex.build(records);
+        keywordIndex.save(keywordIndexFile);
+        System.out.printf("关键词索引完成：词条 %d，耗时 %.1fs%n",
+                keywordIndex.termCount(), (System.currentTimeMillis() - started) / 1000.0);
         return records.size();
     }
 
@@ -186,8 +265,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
         }
 
         System.out.printf("开始补向量，待处理 %d 条（batch=%d）...%n", targets.size(), EMBED_BATCH_SIZE);
-        Map<String, MemoryEvent> allById = repository.load().stream()
-                .collect(Collectors.toMap(MemoryEvent::id, record -> record, (left, right) -> left));
+        Map<String, List<Double>> pendingUpdates = new LinkedHashMap<>();
 
         int updated = 0;
         for (int offset = 0; offset < targets.size(); offset += EMBED_BATCH_SIZE) {
@@ -205,7 +283,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
                 if (embedding == null || embedding.isEmpty()) {
                     continue;
                 }
-                allById.put(record.id(), copyWithEmbedding(record, embedding));
+                pendingUpdates.put(record.id(), embedding);
                 updated++;
             }
 
@@ -214,7 +292,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
             }
         }
 
-        repository.rewrite(new ArrayList<>(allById.values()));
+        repository.updateEmbeddings(pendingUpdates);
         System.out.printf("补向量完成，更新 %d 条。%n", updated);
         return updated;
     }
@@ -225,15 +303,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
         if (target.isEmpty()) {
             return false;
         }
-
-        MemoryEvent deleted = target.get();
-        List<MemoryEvent> updated = repository.load().stream()
-                .map(record -> record.id().equals(deleted.id())
-                        ? copyDeleted(record)
-                        : record)
-                .toList();
-        repository.rewrite(updated);
-        return true;
+        return repository.softDelete(target.get().id());
     }
 
     @Override
@@ -245,9 +315,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
 
     @Override
     public Optional<MemoryEvent> findByPrefix(String idPrefix) throws IOException {
-        return list().stream()
-                .filter(record -> record.id().startsWith(idPrefix))
-                .findFirst();
+        return repository.findByIdPrefix(idPrefix);
     }
 
     @Override
@@ -287,11 +355,24 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
     public List<SearchResult> search(String query, int limit) throws IOException {
         Optional<SemanticUnderstanding> understanding = semanticClient.flatMap(client -> client.understand(query, limit));
         List<MemoryEvent> records = list();
+        return searchWithRecords(query, limit, records, understanding);
+    }
+
+    private List<SearchResult> searchWithRecords(
+            String query,
+            int limit,
+            List<MemoryEvent> records,
+            Optional<SemanticUnderstanding> understanding
+    ) throws IOException {
         int candidateLimit = Math.max(limit * 2, limit);
 
         Set<String> candidateIds = new LinkedHashSet<>();
         if (!keywordIndex.isEmpty()) {
             candidateIds.addAll(keywordIndex.candidateIds(query, SEARCH_CANDIDATE_CAP));
+            String normalizedQuery = RecallQueryNormalizer.normalize(query);
+            if (!normalizedQuery.equals(TextNormalizer.normalize(query))) {
+                candidateIds.addAll(keywordIndex.candidateIds(normalizedQuery, SEARCH_CANDIDATE_CAP));
+            }
         }
 
         List<SearchResult> graphHits = List.of();
@@ -305,10 +386,59 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
         List<MemoryEvent> scoped = narrowRecords(records, candidateIds);
         List<SearchResult> keywordHits = searchEngine.search(query, scoped, candidateLimit, understanding);
 
-        if (graphHits.isEmpty()) {
-            return keywordHits.stream().limit(limit).toList();
+        List<SearchResult> merged = graphHits.isEmpty()
+                ? keywordHits
+                : SearchMerger.merge(keywordHits, graphHits, candidateLimit);
+        return SearchResultDeduplicator.deduplicate(merged, limit);
+    }
+
+    @Override
+    public BenchmarkReport benchmarkLife() throws IOException {
+        List<BenchmarkQuestion> questions = benchmarkQuestionWriter.read();
+        if (questions.isEmpty()) {
+            throw new IllegalStateException("未找到人生记忆标准题，请先执行 seed-life 50000。");
         }
-        return SearchMerger.merge(keywordHits, graphHits, limit);
+        List<MemoryEvent> records = list();
+        Map<String, MetricAccumulator> categories = new LinkedHashMap<>();
+        MetricAccumulator overall = new MetricAccumulator();
+        List<Long> latencies = new ArrayList<>(questions.size());
+
+        int done = 0;
+        for (BenchmarkQuestion question : questions) {
+            long started = System.nanoTime();
+            List<SearchResult> results = searchWithRecords(question.query(), 10, records, Optional.empty());
+            long latency = System.nanoTime() - started;
+            latencies.add(latency);
+            int rank = rankOf(results, question.expectedEventIds());
+            overall.add(rank);
+            categories.computeIfAbsent(question.category(), ignored -> new MetricAccumulator()).add(rank);
+            done++;
+            if (done % 100 == 0 || done == questions.size()) {
+                System.out.printf("  评测进度 %d / %d%n", done, questions.size());
+            }
+        }
+
+        List<Long> sortedLatencies = latencies.stream().sorted().toList();
+        double averageMs = latencies.stream().mapToLong(Long::longValue).average().orElse(0) / 1_000_000.0;
+        int p95Index = Math.max(0, (int) Math.ceil(sortedLatencies.size() * 0.95) - 1);
+        double p95Ms = sortedLatencies.get(p95Index) / 1_000_000.0;
+        List<BenchmarkCategoryResult> categoryResults = categories.entrySet().stream()
+                .map(entry -> entry.getValue().result(entry.getKey()))
+                .toList();
+        return new BenchmarkReport(
+                overall.total, overall.rate(overall.top1), overall.rate(overall.top5),
+                overall.rate(overall.top10), overall.mrr / overall.total,
+                averageMs, p95Ms, categoryResults
+        );
+    }
+
+    private int rankOf(List<SearchResult> results, List<String> expectedIds) {
+        for (int i = 0; i < results.size(); i++) {
+            if (expectedIds.contains(results.get(i).record().id())) {
+                return i + 1;
+            }
+        }
+        return 0;
     }
 
     @Override
@@ -349,6 +479,7 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
         repository.append(event);
         timelineIndexer.index(event, existing);
         indexer.index(event);
+        recallEngine.invalidate();
     }
 
     @Override
@@ -459,5 +590,31 @@ public class DefaultMemoryService implements MemoryCommandService, MemoryQuerySe
                 record.confidence(),
                 true
         );
+    }
+
+    private static class MetricAccumulator {
+        private int total;
+        private int top1;
+        private int top5;
+        private int top10;
+        private double mrr;
+
+        private void add(int rank) {
+            total++;
+            if (rank == 1) top1++;
+            if (rank > 0 && rank <= 5) top5++;
+            if (rank > 0 && rank <= 10) top10++;
+            if (rank > 0) mrr += 1.0 / rank;
+        }
+
+        private double rate(int value) {
+            return total == 0 ? 0 : (double) value / total;
+        }
+
+        private BenchmarkCategoryResult result(String category) {
+            return new BenchmarkCategoryResult(
+                    category, total, rate(top1), rate(top5), rate(top10), total == 0 ? 0 : mrr / total
+            );
+        }
     }
 }

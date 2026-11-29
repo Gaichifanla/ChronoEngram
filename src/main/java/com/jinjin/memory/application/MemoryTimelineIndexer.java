@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 public class MemoryTimelineIndexer {
@@ -24,15 +25,18 @@ public class MemoryTimelineIndexer {
         this.repository = repository;
     }
 
+    public void index(MemoryEvent event, Optional<MemoryEvent> previous) throws IOException {
+        if (previous != null && previous.isPresent()) {
+            repository.append(relation(previous.get(), event));
+        }
+    }
+
     public void index(MemoryEvent event, List<MemoryEvent> existingEvents) throws IOException {
-        MemoryEvent previous = existingEvents.stream()
+        Optional<MemoryEvent> previous = existingEvents.stream()
                 .filter(existing -> !existing.deleted())
                 .filter(existing -> existing.topicKey().equals(event.topicKey()))
-                .max(KNOWLEDGE_ORDER)
-                .orElse(null);
-        if (previous != null) {
-            repository.append(relation(previous, event));
-        }
+                .max(KNOWLEDGE_ORDER);
+        index(event, previous);
     }
 
     public int rebuild(List<MemoryEvent> events) throws IOException {

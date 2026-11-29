@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: chrono-engram-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${CHRONO_PG_DB:-chrono_engram}
+      POSTGRES_USER: ${CHRONO_PG_USER:-chrono}
+      POSTGRES_PASSWORD: ${CHRONO_PG_PASSWORD:-chrono_dev}
+    ports:
+      - "${CHRONO_PG_PORT:-5432}:5432"
+    volumes:
+      - chrono_pg_data:/var/lib/postgresql/data
+      - ./src/main/resources/db/V1__init_schema.sql:/docker-entrypoint-initdb.d/01_init_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CHRONO_PG_USER:-chrono} -d ${CHRONO_PG_DB:-chrono_engram}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  chrono_pg_data:

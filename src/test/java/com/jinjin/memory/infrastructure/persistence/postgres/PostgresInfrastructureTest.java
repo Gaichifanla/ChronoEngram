@@ -1,0 +1,87 @@
+package com.jinjin.memory.infrastructure.persistence.postgres;
+
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class PostgresInfrastructureTest {
+
+    @Test
+    void pgVectorCodecRoundTrip() {
+        List<Double> original = List.of(0.125, -0.5, 0.0, 1.0);
+        String encoded = PgVectorCodec.encode(original);
+        assertEquals("[0.125,-0.5,0.0,1.0]", encoded);
+        assertEquals(original, PgVectorCodec.decode(encoded));
+    }
+
+    @Test
+    void pgVectorCodecHandlesEmptyAndNonFinite() {
+        assertNull(PgVectorCodec.encode(List.of()));
+        assertNull(PgVectorCodec.encode(null));
+        assertTrue(PgVectorCodec.decode(null).isEmpty());
+        assertTrue(PgVectorCodec.decode("[]").isEmpty());
+
+        String encoded = PgVectorCodec.encode(List.of(Double.NaN, Double.POSITIVE_INFINITY, 0.5));
+        assertEquals("[0.0,0.0,0.5]", encoded);
+    }
+
+    @Test
+    void postgresConfigDetectsStorageMode() {
+        assertFalse(PostgresConfig.isPostgresEnabled(Map.of()));
+        assertFalse(PostgresConfig.isPostgresEnabled(Map.of("CHRONO_STORAGE", "jsonl")));
+        assertTrue(PostgresConfig.isPostgresEnabled(Map.of("CHRONO_STORAGE", "postgres")));
+        assertTrue(PostgresConfig.isPostgresEnabled(Map.of("CHRONO_STORAGE", "pg")));
+        assertTrue(PostgresConfig.isPostgresEnabled(Map.of("CHRONO_PG_URL", "jdbc:postgresql://localhost:5432/test")));
+        assertFalse(PostgresConfig.isPostgresEnabled(Map.of(
+                "CHRONO_STORAGE", "jsonl",
+                "CHRONO_PG_URL", "jdbc:postgresql://localhost:5432/test"
+        )));
+    }
+
+    @Test
+    void postgresConfigParsesScopeAndDefaults() {
+        PostgresConfig config = PostgresConfig.fromMap(Map.of(
+                "CHRONO_NAMESPACE", "work",
+                "CHRONO_USER_ID", "alice",
+                "CHRONO_AGENT_ID", "claude-code",
+                "CHRONO_PG_POOL_SIZE", "16",
+                "CHRONO_PG_AUTO_INIT", "false"
+        ));
+        assertEquals(PostgresConfig.DEFAULT_URL, config.jdbcUrl());
+        assertEquals("work", config.namespace());
+        assertEquals("alice", config.userId());
+        assertEquals("claude-code", config.agentId());
+        assertEquals(16, config.maxPoolSize());
+        assertFalse(config.autoInitSchema());
+    }
+
+    @Test
+    void classpathPropertiesLoadAndEnvOverridesFile() {
+        Map<String, String> fileProps = PostgresConfig.loadFileProperties();
+        assertEquals("postgres", fileProps.get("chrono.storage"));
+        assertTrue(PostgresConfig.isPostgresEnabled(fileProps, Map.of()));
+        assertFalse(PostgresConfig.isPostgresEnabled(fileProps, Map.of("CHRONO_STORAGE", "jsonl")));
+
+        PostgresConfig resolved = PostgresConfig.resolve(fileProps, Map.of("CHRONO_PG_USER", "custom_user"));
+        assertEquals("custom_user", resolved.username());
+        assertEquals("postgres", resolved.password());
+    }
+
+    @Test
+    void schemaSqlLoadsAndSplitsCleanly() throws IOException {
+        String sql = PostgresDataSourceFactory.loadSchemaSql();
+        List<String> statements = PostgresDataSourceFactory.splitSqlStatements(sql);
+        assertTrue(statements.size() >= 15, "Expected extensions, tables, and indexes in V1__init_schema.sql");
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE EXTENSION IF NOT EXISTS vector")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE EXTENSION IF NOT EXISTS pg_trgm")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_events")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_event_relations")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_graph_nodes")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_graph_links")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("USING hnsw")));
+    }
+}

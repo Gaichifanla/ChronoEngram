@@ -15,10 +15,14 @@ public class HelpCommandExecutor implements CommandExecutor {
               show 记忆ID前缀              查看记忆详情
               delete 记忆ID前缀            删除记忆
               seed [数量]                  批量写入生活常识测试记忆，默认 100000 条
+              seed-life [数量]             写入国内人生记忆评测集，默认 50000 条
+              seed-life-story              写入陈明的人工校验人生主时间线
               reindex                      清空并重建分层图 + 关键词倒排索引
+              reindex-keywords             仅重建关键词倒排索引
               relearn                      从现有记忆重建稀疏联想网络
               embed [数量] [--force]       批量补向量（需 semantic-service）
               stats                        查看记忆/图/索引/侧车状态
+              benchmark-life               运行人生记忆标准题评测
               exit                         退出交互模式
 
             语义侧车（可选）：

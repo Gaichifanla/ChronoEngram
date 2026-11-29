@@ -13,6 +13,8 @@ import java.util.List;
 import java.util.Optional;
 
 public class SearchEngine {
+    private static final double MIN_RELEVANCE_SCORE = 18.0;
+
     public List<SearchResult> search(String query, List<MemoryEvent> records, int limit) {
         return search(query, records, limit, Optional.empty());
     }
@@ -24,11 +26,14 @@ public class SearchEngine {
             Optional<SemanticUnderstanding> understanding
     ) {
         QueryTerms terms = QueryTerms.from(query);
+        SearchQueryProfile profile = SearchQueryProfile.of(query);
         return records.stream()
-                .map(record -> score(record, terms, understanding))
-                .filter(result -> result.score() > 0)
+                .map(record -> score(record, terms, profile, understanding))
+                .filter(result -> result.score() >= MIN_RELEVANCE_SCORE)
                 .sorted(Comparator.comparing(SearchResult::score).reversed()
                         .thenComparing(result -> result.record().learnedAt(), Comparator.reverseOrder()))
+                .filter(result -> profile.hasSufficientEvidence(result.record())
+                        || result.reason().contains("语义相似度"))
                 .limit(limit)
                 .toList();
     }
@@ -36,45 +41,12 @@ public class SearchEngine {
     private SearchResult score(
             MemoryEvent record,
             QueryTerms terms,
+            SearchQueryProfile profile,
             Optional<SemanticUnderstanding> understanding
     ) {
         double score = 0;
         List<String> reasons = new ArrayList<>();
-        String normalizedContent = TextNormalizer.normalize(record.content());
-        String normalizedTitle = TextNormalizer.normalize(record.title());
-        String normalizedQuery = TextNormalizer.normalize(terms.original());
-
-        if (!normalizedQuery.isBlank() && normalizedContent.contains(normalizedQuery)) {
-            score += 8;
-            reasons.add("原文完整命中");
-        }
-        if (!normalizedQuery.isBlank() && normalizedTitle.contains(normalizedQuery)) {
-            score += 6;
-            reasons.add("标题完整命中");
-        }
-
-        for (String term : terms.terms()) {
-            boolean matched = false;
-            if (normalizedTitle.contains(term)) {
-                score += 4;
-                matched = true;
-            }
-            if (record.tags().stream().map(TextNormalizer::normalize).anyMatch(tag -> tag.contains(term) || term.contains(tag))) {
-                score += 3;
-                matched = true;
-            }
-            if (record.entities().stream().map(TextNormalizer::normalize).anyMatch(entity -> entity.contains(term) || term.contains(entity))) {
-                score += 3;
-                matched = true;
-            }
-            if (normalizedContent.contains(term)) {
-                score += Math.max(1.0, Math.min(3.0, term.length() / 2.0));
-                matched = true;
-            }
-            if (matched) {
-                reasons.add("命中“" + term + "”");
-            }
-        }
+        score += profile.lexicalScore(record, reasons);
 
         if (understanding.isPresent()) {
             SemanticUnderstanding ctx = understanding.get();

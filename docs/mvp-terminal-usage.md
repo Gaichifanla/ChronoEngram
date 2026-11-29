@@ -37,6 +37,8 @@ list
 show 记忆ID前缀
 delete 记忆ID前缀
 seed 100000
+seed-life 50000
+seed-life-story
 relearn
 exit
 ```
@@ -78,6 +80,30 @@ java -Dfile.encoding=UTF-8 -cp target/classes com.jinjin.memory.Main relearn
 ```bash
 java -Dfile.encoding=UTF-8 -cp target/classes com.jinjin.memory.Main recall 睡眠有什么建议
 ```
+
+生成国内人生记忆评测集：
+
+```bash
+java -Dfile.encoding=UTF-8 -cp target/classes com.jinjin.memory.Main seed-life 50000
+```
+
+命令会生成事件、分层图、联想网络、主题时间轴和关键词索引，并把带正确事件 ID 的标准问题写入 `data/benchmarks/life-questions.jsonl`。为避免污染评测，检测到人生数据集后不会重复灌入。
+
+写入人工校验的陈明人生主时间线：
+
+```bash
+java -Dfile.encoding=UTF-8 -cp target/classes com.jinjin.memory.Main seed-life-story
+```
+
+合成人生数据只用于负载与排序评测，主时间线负责提供出生、入学、大学录取、毕业和工作等连贯事实。
+
+运行标准题评测：
+
+```bash
+java -Xmx3g -Dfile.encoding=UTF-8 -cp target/classes com.jinjin.memory.Main benchmark-life
+```
+
+输出包括总体和各题型的 Top1、Recall@5、Recall@10、MRR、平均延迟与 P95 延迟。
 
 ## 数据位置
 

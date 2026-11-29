@@ -2,6 +2,7 @@ target/
 data/
 *.class
 .idea/
+application-local.properties
 
 # Python semantic sidecar
 semantic-service/.venv/

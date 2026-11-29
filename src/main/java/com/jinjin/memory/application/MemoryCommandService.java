@@ -1,6 +1,7 @@
 package com.jinjin.memory.application;
 
 import com.jinjin.memory.domain.MemoryEvent;
+import com.jinjin.memory.domain.LifeSeedResult;
 
 import java.io.IOException;
 
@@ -9,7 +10,13 @@ public interface MemoryCommandService {
 
     int seedBasicKnowledge(int count) throws IOException;
 
+    LifeSeedResult seedLifeMemories(int count) throws IOException;
+
+    int seedCanonicalLifeStory() throws IOException;
+
     int reindexGraph() throws IOException;
+
+    int reindexKeywords() throws IOException;
 
     int rebuildAssociativeMemory() throws IOException;
 

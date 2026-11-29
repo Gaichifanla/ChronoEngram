@@ -11,9 +11,11 @@ public class DefaultCommandValidator implements CommandValidator {
             case SHOW -> requireArgument(command, "用法：show 记忆ID前缀");
             case DELETE -> requireArgument(command, "用法：delete 记忆ID前缀");
             case SEED -> validateSeed(command);
+            case SEED_LIFE -> validateLifeSeed(command);
             case EMBED -> validateEmbed(command);
             case UNKNOWN -> ValidationResult.invalid("未知命令，输入 help 查看可用命令。");
-            case LIST, REINDEX, REBUILD_ASSOCIATIVE, STATS, HELP, EXIT -> ValidationResult.ok();
+            case LIST, SEED_LIFE_STORY, REINDEX, REINDEX_KEYWORDS, REBUILD_ASSOCIATIVE, STATS,
+                    BENCHMARK_LIFE, HELP, EXIT -> ValidationResult.ok();
         };
     }
 
@@ -59,6 +61,24 @@ public class DefaultCommandValidator implements CommandValidator {
             return ValidationResult.ok();
         } catch (NumberFormatException e) {
             return ValidationResult.invalid("用法：seed [数量]，例如 seed 100000");
+        }
+    }
+
+    private ValidationResult validateLifeSeed(ParsedCommand command) {
+        if (command.argument().isBlank()) {
+            return ValidationResult.ok();
+        }
+        try {
+            int count = Integer.parseInt(command.argument());
+            if (count < 1_000) {
+                return ValidationResult.invalid("seed-life 数量不能少于 1000 条。");
+            }
+            if (count > 1_000_000) {
+                return ValidationResult.invalid("seed-life 数量不能超过 1000000 条。");
+            }
+            return ValidationResult.ok();
+        } catch (NumberFormatException e) {
+            return ValidationResult.invalid("用法：seed-life [数量]，例如 seed-life 50000");
         }
     }
 }
