@@ -1,4 +1,4 @@
-package com.jinjin.memory.mcp;
+package com.jinjin.memory.mcp.core;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -8,24 +8,22 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.Optional;
 
 /**
- * Pure JSON-RPC 2.0 / MCP (Model Context Protocol 2024-11-05) message handler.
+ * Pure JSON-RPC 2.0 / MCP (2024-11-05) protocol dispatcher.
+ * Knows nothing about concrete memory tools; delegates all tool listing and execution to {@link McpToolRegistry}.
  */
-public class McpProtocolHandler {
+public final class McpProtocolHandler {
     public static final String PROTOCOL_VERSION = "2024-11-05";
     public static final String SERVER_NAME = "chrono-engram-mcp";
     public static final String SERVER_VERSION = "1.0.0";
 
-    private final MemoryMcpTools tools;
+    private final McpToolRegistry registry;
     private final ObjectMapper mapper;
 
-    public McpProtocolHandler(MemoryMcpTools tools, ObjectMapper mapper) {
-        this.tools = tools;
+    public McpProtocolHandler(McpToolRegistry registry, ObjectMapper mapper) {
+        this.registry = registry;
         this.mapper = mapper;
     }
 
-    /**
-     * Handles a single JSON-RPC line. Returns empty for notifications (no response required).
-     */
     public Optional<String> handleMessage(String rawJson) {
         if (rawJson == null || rawJson.isBlank()) {
             return Optional.empty();
@@ -41,7 +39,6 @@ public class McpProtocolHandler {
         String method = request.path("method").asText("");
         JsonNode params = request.get("params");
 
-        // JSON-RPC notification (no id): do not emit response
         if (id == null || id.isNull()) {
             return Optional.empty();
         }
@@ -74,7 +71,7 @@ public class McpProtocolHandler {
 
     private ObjectNode toolsListResult() {
         ObjectNode result = mapper.createObjectNode();
-        result.set("tools", tools.listToolDefinitions());
+        result.set("tools", registry.listDefinitions(mapper));
         return result;
     }
 
@@ -87,7 +84,7 @@ public class McpProtocolHandler {
         ObjectNode textItem = content.addObject();
         textItem.put("type", "text");
         try {
-            String output = tools.callTool(toolName, arguments);
+            String output = registry.dispatch(toolName, arguments, mapper);
             textItem.put("text", output);
             result.put("isError", false);
         } catch (Exception e) {

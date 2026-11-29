@@ -18,6 +18,12 @@ import com.jinjin.memory.domain.SelectedMemory;
 import com.jinjin.memory.domain.TemporalPrecision;
 import com.jinjin.memory.domain.TemporalRange;
 import com.jinjin.memory.domain.TimelineEntry;
+import com.jinjin.memory.mcp.core.McpProtocolHandler;
+import com.jinjin.memory.mcp.core.McpToolRegistry;
+import com.jinjin.memory.mcp.tools.MemoryAddTool;
+import com.jinjin.memory.mcp.tools.MemoryRecallTool;
+import com.jinjin.memory.mcp.tools.MemoryStatsTool;
+import com.jinjin.memory.mcp.tools.MemoryTimelineTool;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -30,9 +36,19 @@ class McpProtocolHandlerTest {
 
     private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
+    private McpProtocolHandler newHandler() {
+        McpToolRegistry registry = new McpToolRegistry().registerAll(List.of(
+                new MemoryAddTool(stubCommands()),
+                new MemoryRecallTool(stubQueries()),
+                new MemoryTimelineTool(stubQueries()),
+                new MemoryStatsTool(stubQueries())
+        ));
+        return new McpProtocolHandler(registry, mapper);
+    }
+
     @Test
     void handlesInitializeNotificationAndToolsList() throws Exception {
-        McpProtocolHandler handler = new McpProtocolHandler(new MemoryMcpTools(stubCommands(), stubQueries(), mapper), mapper);
+        McpProtocolHandler handler = newHandler();
 
         String initResp = handler.handleMessage(
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
@@ -41,7 +57,6 @@ class McpProtocolHandlerTest {
         assertEquals(McpProtocolHandler.PROTOCOL_VERSION, initNode.path("result").path("protocolVersion").asText());
         assertEquals(McpProtocolHandler.SERVER_NAME, initNode.path("result").path("serverInfo").path("name").asText());
 
-        // Notifications must return no response
         assertTrue(handler.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").isEmpty());
 
         String listResp = handler.handleMessage(
@@ -53,7 +68,7 @@ class McpProtocolHandlerTest {
 
     @Test
     void executesMemoryRecallToolAndReturnsContextPackJson() throws Exception {
-        McpProtocolHandler handler = new McpProtocolHandler(new MemoryMcpTools(stubCommands(), stubQueries(), mapper), mapper);
+        McpProtocolHandler handler = newHandler();
 
         String callResp = handler.handleMessage(
                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\","
@@ -71,10 +86,27 @@ class McpProtocolHandlerTest {
     }
 
     @Test
+    void enforcesValidationAndRejectsDuplicateRegistration() throws Exception {
+        McpProtocolHandler handler = newHandler();
+
+        // Missing required 'content' for memory_add
+        String invalidResp = handler.handleMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_add\",\"arguments\":{}}}"
+        ).orElseThrow();
+        JsonNode invalidRoot = mapper.readTree(invalidResp);
+        assertTrue(invalidRoot.path("result").path("isError").asBoolean());
+        assertTrue(invalidRoot.path("result").path("content").get(0).path("text").asText().contains("content"));
+
+        // Duplicate registration must fail fast
+        McpToolRegistry registry = new McpToolRegistry().register(new MemoryStatsTool(stubQueries()));
+        assertThrows(IllegalStateException.class, () -> registry.register(new MemoryStatsTool(stubQueries())));
+    }
+
+    @Test
     void returnsToolErrorForUnknownTool() throws Exception {
-        McpProtocolHandler handler = new McpProtocolHandler(new MemoryMcpTools(stubCommands(), stubQueries(), mapper), mapper);
+        McpProtocolHandler handler = newHandler();
         String callResp = handler.handleMessage(
-                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"non_existent\"}}"
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"non_existent\"}}"
         ).orElseThrow();
         JsonNode root = mapper.readTree(callResp);
         assertTrue(root.path("result").path("isError").asBoolean());
