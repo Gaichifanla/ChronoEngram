@@ -26,7 +26,14 @@ CLASSPATH="${CLASSPATH}:${M2_REPO}/org/slf4j/slf4j-simple/1.7.36/slf4j-simple-1.
 
 export CHRONO_STORAGE="${CHRONO_STORAGE:-postgres}"
 export CHRONO_NAMESPACE="${CHRONO_NAMESPACE:-default}"
-export JINJIN_SEMANTIC_URL="${JINJIN_SEMANTIC_URL:-off}"
+# Default to local semantic-service for pgvector HNSW recall; gracefully degrades if offline
+export JINJIN_SEMANTIC_URL="${JINJIN_SEMANTIC_URL:-http://127.0.0.1:8710}"
 
 cd "${ROOT_DIR}"
+
+FAT_JAR="${SCRIPT_DIR}/target/chrono-engram-mcp.jar"
+if [[ -f "${FAT_JAR}" ]]; then
+  exec "${JAVA_BIN}" -Dfile.encoding=UTF-8 -jar "${FAT_JAR}"
+fi
+
 exec "${JAVA_BIN}" -Dfile.encoding=UTF-8 -cp "${CLASSPATH}" com.jinjin.memory.mcp.McpServerMain

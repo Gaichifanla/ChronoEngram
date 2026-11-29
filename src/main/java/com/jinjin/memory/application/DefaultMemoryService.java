@@ -73,6 +73,7 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     private final AssociativeMemoryEngine associativeMemory;
     private final HybridRecallPipeline recallPipeline;
     private final Path keywordIndexFile;
+    private final boolean associativeEnabled;
     private final AutoTagger fallbackTagger = new AutoTagger();
     private final SnowflakeIdGenerator idGenerator;
 
@@ -92,7 +93,8 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
             HierarchicalRecallEngine recallEngine,
             AssociativeMemoryEngine associativeMemory,
             HybridRecallPipeline recallPipeline,
-            Path keywordIndexFile
+            Path keywordIndexFile,
+            boolean associativeEnabled
     ) throws IOException {
         this.repository = repository;
         this.graphRepository = graphRepository;
@@ -108,7 +110,8 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         this.associativeMemory = associativeMemory;
         this.recallPipeline = recallPipeline;
         this.keywordIndexFile = keywordIndexFile;
-        this.keywordIndex = KeywordIndex.load(keywordIndexFile);
+        this.associativeEnabled = associativeEnabled;
+        this.keywordIndex = keywordIndexFile == null ? new KeywordIndex(Map.of()) : KeywordIndex.load(keywordIndexFile);
         this.idGenerator = SnowflakeIdGenerator.defaultGenerator();
     }
 
@@ -159,7 +162,9 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         timelineIndexer.index(record, previous);
         indexer.index(record);
         recallEngine.invalidate();
-        associativeMemory.learn(record);
+        if (associativeEnabled) {
+            associativeMemory.learn(record);
+        }
         return record;
     }
 
@@ -373,6 +378,11 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     }
 
     @Override
+    public List<MemoryEvent> recent(int limit) throws IOException {
+        return repository.findRecent(limit);
+    }
+
+    @Override
     public Optional<MemoryEvent> findByPrefix(String idPrefix) throws IOException {
         return repository.findByIdPrefix(idPrefix);
     }
@@ -388,7 +398,9 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         long themes = nodes.stream().filter(node -> node.layer() == MemoryLayer.THEME).count();
         long schemas = nodes.stream().filter(node -> node.layer() == MemoryLayer.SCHEMA).count();
         boolean semanticUp = semanticClient.map(SemanticServiceClient::ping).orElse(false);
-        AssociativeMemoryStats associativeStats = associativeMemory.stats();
+        AssociativeMemoryStats associativeStats = associativeEnabled
+                ? associativeMemory.stats()
+                : new AssociativeMemoryStats(0, 0, 0);
 
         return new MemoryStats(
                 all.size(),

@@ -17,7 +17,9 @@ import com.jinjin.memory.domain.TimelineEntry;
 import com.jinjin.memory.mcp.core.McpProtocolHandler;
 import com.jinjin.memory.mcp.core.McpToolRegistry;
 import com.jinjin.memory.mcp.tools.MemoryAddTool;
+import com.jinjin.memory.mcp.tools.MemoryForgetTool;
 import com.jinjin.memory.mcp.tools.MemoryRecallTool;
+import com.jinjin.memory.mcp.tools.MemoryRecentTool;
 import com.jinjin.memory.mcp.tools.MemoryStatsTool;
 import com.jinjin.memory.mcp.tools.MemoryTimelineTool;
 import org.junit.jupiter.api.Test;
@@ -38,6 +40,8 @@ class McpProtocolHandlerTest {
                 new MemoryAddTool(engine),
                 new MemoryRecallTool(engine),
                 new MemoryTimelineTool(engine),
+                new MemoryRecentTool(engine),
+                new MemoryForgetTool(engine),
                 new MemoryStatsTool(engine)
         ));
         return new McpProtocolHandler(registry, mapper);
@@ -60,7 +64,7 @@ class McpProtocolHandlerTest {
                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
         ).orElseThrow();
         JsonNode tools = mapper.readTree(listResp).path("result").path("tools");
-        assertEquals(4, tools.size());
+        assertEquals(6, tools.size());
     }
 
     @Test
@@ -153,8 +157,9 @@ class McpProtocolHandlerTest {
             }
 
             @Override public List<TimelineEntry> timeline(String topic) { return List.of(); }
+            @Override public List<MemoryEvent> recent(int limit) { return List.of(); }
             @Override public Optional<MemoryEvent> findByPrefix(String idPrefix) { return Optional.empty(); }
-            @Override public boolean deleteByPrefix(String idPrefix) { return false; }
+            @Override public boolean deleteByPrefix(String idPrefix) { return "e1".equals(idPrefix); }
             @Override public MemoryStats stats() {
                 return new MemoryStats(1, 1, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, false, 0, 0, 0);
             }

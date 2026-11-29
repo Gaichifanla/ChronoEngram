@@ -1,0 +1,131 @@
+{
+  "memories": [
+    {
+      "content": "我打算2026年12月20日把订单服务从MySQL迁到PostgreSQL，主要担心双写一致性。",
+      "topic": "订单服务迁移",
+      "event_type": "OBSERVATION",
+      "entities": ["订单服务", "MySQL", "PostgreSQL"]
+    },
+    {
+      "content": "订单服务迁移推迟到2027年1月15日，双写方案改为CDC同步。",
+      "topic": "订单服务迁移",
+      "event_type": "CORRECTION",
+      "entities": ["订单服务", "PostgreSQL", "CDC"]
+    },
+    {
+      "content": "张三上周一离职，我今天才知道。",
+      "topic": "张三离职",
+      "event_type": "OBSERVATION",
+      "entities": ["张三"]
+    },
+    {
+      "content": "HR今天确认张三已经离职。",
+      "topic": "张三离职",
+      "event_type": "CONFIRMATION",
+      "entities": ["张三", "HR"]
+    },
+    {
+      "content": "更正：张三实际离职日期是2026年11月18日。",
+      "topic": "张三离职",
+      "event_type": "CORRECTION",
+      "entities": ["张三"]
+    },
+    {
+      "content": "ChronoEngram项目采用PostgreSQL16和pgvector，MCP做成了独立解耦模块。",
+      "topic": "ChronoEngram架构",
+      "event_type": "OBSERVATION",
+      "entities": ["ChronoEngram", "PostgreSQL", "pgvector", "MCP"]
+    },
+    {
+      "content": "我乳糖不耐受，喝普通牛奶会拉肚子，平时只喝燕麦奶。",
+      "topic": "饮食偏好",
+      "event_type": "OBSERVATION",
+      "entities": ["乳糖不耐受", "燕麦奶"]
+    },
+    {
+      "content": "线上Redis集群默认超时时间是500毫秒，慢查询阈值设为10毫秒。",
+      "topic": "Redis线上配置",
+      "event_type": "OBSERVATION",
+      "entities": ["Redis"]
+    },
+    {
+      "content": "更新：线上Redis集群超时时间调整为300毫秒。",
+      "topic": "Redis线上配置",
+      "event_type": "UPDATE",
+      "entities": ["Redis"]
+    },
+    {
+      "content": "临时测试记录：这条记忆稍后会被 memory_forget 删除。",
+      "topic": "临时测试",
+      "event_type": "OBSERVATION",
+      "entities": ["临时测试"],
+      "forget_after_seed": true
+    }
+  ],
+  "cases": [
+    {
+      "id": "correction-order-migration",
+      "category": "correction",
+      "cue": "订单服务迁移计划和双写方案",
+      "expect_abstained": false,
+      "expect_top1_contains": "2027年1月15日",
+      "expect_top1_type": "CORRECTION"
+    },
+    {
+      "id": "correction-zhangsan-leave",
+      "category": "correction",
+      "cue": "张三离职日期是什么时候",
+      "expect_abstained": false,
+      "expect_top1_contains": "2026年11月18日",
+      "expect_top1_type": "CORRECTION"
+    },
+    {
+      "id": "update-redis-timeout",
+      "category": "correction",
+      "cue": "线上Redis集群超时时间是多少",
+      "expect_abstained": false,
+      "expect_top1_contains": "300毫秒",
+      "expect_top1_type": "UPDATE"
+    },
+    {
+      "id": "fact-chrono-architecture",
+      "category": "fact",
+      "cue": "ChronoEngram数据库和MCP架构",
+      "expect_abstained": false,
+      "expect_top1_contains": "pgvector"
+    },
+    {
+      "id": "fact-diet-lexical",
+      "category": "fact",
+      "cue": "喝牛奶会不会有问题",
+      "expect_abstained": false,
+      "expect_top1_contains": "燕麦奶"
+    },
+    {
+      "id": "semantic-latte-paraphrase",
+      "category": "semantic_paraphrase",
+      "cue": "点拿铁咖啡要注意什么",
+      "expect_abstained": false,
+      "expect_top1_contains": "燕麦奶",
+      "requires_semantic_service": true
+    },
+    {
+      "id": "abstain-tokyo-hotel",
+      "category": "abstention",
+      "cue": "去年在东京住的哪家酒店",
+      "expect_abstained": true
+    },
+    {
+      "id": "abstain-quantum-physics",
+      "category": "abstention",
+      "cue": "量子力学薛定谔方程推导",
+      "expect_abstained": true
+    },
+    {
+      "id": "abstain-forgotten-memory",
+      "category": "forget",
+      "cue": "临时测试记录稍后会被删除",
+      "expect_abstained": true
+    }
+  ]
+}

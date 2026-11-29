@@ -2,6 +2,7 @@ package com.jinjin.memory.infrastructure.recall;
 
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.infrastructure.persistence.postgres.PostgresMemoryRepository;
+import com.jinjin.memory.infrastructure.search.QueryTerms;
 import com.jinjin.memory.infrastructure.search.RecallQueryNormalizer;
 
 import java.io.IOException;
@@ -40,6 +41,19 @@ public final class PgTrigramRetriever implements CandidateRetriever {
         if (!normalized.isBlank() && !normalized.equals(cue)) {
             for (MemoryEvent event : repository.searchByTrigram(normalized, context.candidateLimit())) {
                 dedup.putIfAbsent(event.id(), event);
+            }
+        }
+        if (dedup.size() < context.request().topK()) {
+            for (String term : QueryTerms.from(cue).terms()) {
+                if (term.length() < 2) {
+                    continue;
+                }
+                for (MemoryEvent event : repository.searchByTrigram(term, context.candidateLimit())) {
+                    dedup.putIfAbsent(event.id(), event);
+                }
+                if (dedup.size() >= context.candidateLimit()) {
+                    break;
+                }
             }
         }
         return dedup.values().stream().map(RetrievedCandidate::of).toList();

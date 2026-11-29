@@ -14,7 +14,7 @@ def test_health() -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    assert body["embedding_dim"] == 384
+    assert body["embedding_dim"] == 512
 
 
 def test_analyze_poem() -> None:
@@ -25,8 +25,8 @@ def test_analyze_poem() -> None:
     assert response.status_code == 200
     body = response.json()
     assert "学习" in [h["label"] for h in body["layer_hints"] if h["layer"] == "SCHEMA"]
-    assert body["embedding_dim"] == 384
-    assert len(body["embedding"]) == 384
+    assert body["embedding_dim"] == 512
+    assert len(body["embedding"]) == 512
 
 
 def test_understand_query() -> None:
@@ -48,3 +48,22 @@ def test_embed_batch() -> None:
     assert response.status_code == 200
     body = response.json()
     assert len(body["items"]) == 2
+
+
+def test_rerank() -> None:
+    response = client.post(
+        "/api/v1/rerank",
+        json={
+            "query": "订单服务迁移计划",
+            "documents": [
+                "今天天气真不错适合散步",
+                "订单服务迁移推迟到2027年1月15日，双写方案改为CDC同步。",
+            ],
+            "ids": ["d1", "d2"],
+            "top_k": 2,
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["items"]) == 2
+    assert body["items"][0]["id"] == "d2"

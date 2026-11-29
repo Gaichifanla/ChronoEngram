@@ -30,6 +30,9 @@ public interface MemoryEngine {
     /** Retrieve the chronological cognitive timeline for a topic or keyword. */
     List<TimelineEntry> timeline(String topic) throws IOException;
 
+    /** List the most recently learned active memories. */
+    List<MemoryEvent> recent(int limit) throws IOException;
+
     /** Find an active memory event by ID prefix. */
     Optional<MemoryEvent> findByPrefix(String idPrefix) throws IOException;
 

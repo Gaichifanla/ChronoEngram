@@ -60,3 +60,14 @@ class HealthResponse(BaseModel):
     embedding_backend: str
     embedding_model: str
     embedding_dim: Optional[int]
+
+
+class RerankItem(BaseModel):
+    index: int
+    id: Optional[str] = None
+    score: float
+
+
+class RerankResponse(BaseModel):
+    items: List[RerankItem]
+    reranker_backend: str

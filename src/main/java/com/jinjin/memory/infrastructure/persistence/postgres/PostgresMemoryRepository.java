@@ -210,6 +210,23 @@ public class PostgresMemoryRepository implements MemoryRepository {
     }
 
     @Override
+    public List<MemoryEvent> findRecent(int limit) throws IOException {
+        String sql = "SELECT " + SELECT_COLUMNS
+                + " FROM memory_events WHERE namespace = ? AND user_id = ? AND agent_id = ?"
+                + " AND NOT deleted ORDER BY learned_at DESC LIMIT ?";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setString(2, userId);
+            ps.setString(3, agentId);
+            ps.setInt(4, Math.max(1, limit));
+            return readEvents(ps);
+        } catch (SQLException e) {
+            throw new IOException("查询最近记忆失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
     public boolean softDelete(String id) throws IOException {
         String sql = "UPDATE memory_events SET deleted = TRUE WHERE id = ? AND namespace = ? AND user_id = ? AND agent_id = ? AND NOT deleted";
         try (Connection connection = dataSource.getConnection();
@@ -271,7 +288,7 @@ public class PostgresMemoryRepository implements MemoryRepository {
         }
         String sql = "SELECT " + SELECT_COLUMNS
                 + " FROM memory_events WHERE namespace = ? AND user_id = ? AND agent_id = ? AND NOT deleted"
-                + " AND (content ILIKE ? OR topic_key ILIKE ? OR similarity(content, ?) > 0.12 OR similarity(topic_key, ?) > 0.15)"
+                + " AND (content ILIKE ? OR topic_key ILIKE ? OR similarity(content, ?) > 0.05 OR similarity(topic_key, ?) > 0.08)"
                 + " ORDER BY GREATEST(similarity(content, ?), similarity(topic_key, ?)) DESC, learned_at DESC"
                 + " LIMIT ?";
         String pattern = "%" + query.trim() + "%";

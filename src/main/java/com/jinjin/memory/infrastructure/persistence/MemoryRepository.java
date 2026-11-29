@@ -34,6 +34,15 @@ public interface MemoryRepository {
                 .max(Comparator.comparing(MemoryEvent::learnedAt));
     }
 
+    default List<MemoryEvent> findRecent(int limit) throws IOException {
+        int safeLimit = Math.max(1, limit);
+        return load().stream()
+                .filter(record -> !record.deleted())
+                .sorted(Comparator.comparing(MemoryEvent::learnedAt).reversed())
+                .limit(safeLimit)
+                .toList();
+    }
+
     default boolean softDelete(String id) throws IOException {
         List<MemoryEvent> all = load();
         boolean found = all.stream().anyMatch(record -> record.id().equals(id) && !record.deleted());

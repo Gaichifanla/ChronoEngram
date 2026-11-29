@@ -23,3 +23,12 @@ class EmbedRequest(BaseModel):
 
     texts: List[str] = Field(min_length=1, max_length=64)
     ids: Optional[List[str]] = Field(default=None, description="与 texts 一一对应的外部 ID")
+
+
+class RerankRequest(BaseModel):
+    """候选精排请求：对粗排 Top-N 记忆进行语义重排。"""
+
+    query: str = Field(min_length=1)
+    documents: List[str] = Field(min_length=1, max_length=64)
+    ids: Optional[List[str]] = Field(default=None)
+    top_k: int = Field(default=10, ge=1, le=50)

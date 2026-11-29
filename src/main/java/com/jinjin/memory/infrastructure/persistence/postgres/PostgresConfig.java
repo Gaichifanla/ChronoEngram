@@ -69,6 +69,18 @@ public record PostgresConfig(
         return !url.isBlank();
     }
 
+    public static boolean isAssociativeEnabled(boolean postgresMode) {
+        return isAssociativeEnabled(loadFileProperties(), System.getenv(), postgresMode);
+    }
+
+    public static boolean isAssociativeEnabled(Map<String, String> fileProps, Map<String, String> env, boolean postgresMode) {
+        String raw = lookup(env, "CHRONO_ASSOCIATIVE_ENABLED", fileProps, "chrono.associative.enabled", "");
+        if (!raw.isBlank()) {
+            return "true".equalsIgnoreCase(raw);
+        }
+        return !postgresMode;
+    }
+
     static Map<String, String> loadFileProperties() {
         Map<String, String> merged = new LinkedHashMap<>();
         loadClasspath(merged);

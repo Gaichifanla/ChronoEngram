@@ -2,9 +2,17 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 
-from app.schemas.requests import AnalyzeRequest, EmbedRequest, UnderstandRequest
-from app.schemas.responses import AnalyzeResponse, EmbedResponse, HealthResponse, UnderstandResponse, VectorItem
-from app.services import embedder
+from app.schemas.requests import AnalyzeRequest, EmbedRequest, RerankRequest, UnderstandRequest
+from app.schemas.responses import (
+    AnalyzeResponse,
+    EmbedResponse,
+    HealthResponse,
+    RerankItem,
+    RerankResponse,
+    UnderstandResponse,
+    VectorItem,
+)
+from app.services import embedder, reranker
 from app.services.analyzer import analyze
 from app.services.query_understander import understand
 
@@ -47,3 +55,20 @@ def embed_batch(request: EmbedRequest) -> EmbedResponse:
         embedding_model=embedder.model_name(),
         embedding_dim=embedder.embedding_dim(),
     )
+
+
+@router.post("/rerank", response_model=RerankResponse)
+def rerank_candidates(request: RerankRequest) -> RerankResponse:
+    if request.ids is not None and len(request.ids) != len(request.documents):
+        raise HTTPException(status_code=400, detail="ids length must match documents length")
+
+    ranked, backend = reranker.rerank(request.query, request.documents, request.top_k)
+    items = [
+        RerankItem(
+            index=idx,
+            id=request.ids[idx] if request.ids else None,
+            score=score,
+        )
+        for idx, score in ranked
+    ]
+    return RerankResponse(items=items, reranker_backend=backend)

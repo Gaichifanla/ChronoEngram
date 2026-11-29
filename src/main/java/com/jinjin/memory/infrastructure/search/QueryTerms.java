@@ -8,8 +8,8 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-record QueryTerms(String original, List<String> terms) {
-    static QueryTerms from(String query) {
+public record QueryTerms(String original, List<String> terms) {
+    public static QueryTerms from(String query) {
         LinkedHashSet<String> terms = new LinkedHashSet<>();
         String normalized = TextNormalizer.normalize(query);
 

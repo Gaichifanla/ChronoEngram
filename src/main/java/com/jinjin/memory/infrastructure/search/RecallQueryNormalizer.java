@@ -22,6 +22,13 @@ public final class RecallQueryNormalizer {
                 .replace("哪一年", "")
                 .replace("哪年", "")
                 .replace("何时", "")
-                .replace("时间", "");
+                .replace("时间", "")
+                .replace("会不会有问题", "")
+                .replace("有没有问题", "")
+                .replace("要注意什么", "")
+                .replace("是多少", "")
+                .replace("是什么", "")
+                .replace("有哪些", "")
+                .replace("怎么办", "");
     }
 }

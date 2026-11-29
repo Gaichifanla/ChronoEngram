@@ -70,7 +70,10 @@ public final class MemoryRuntime implements AutoCloseable {
         TopicTimelineLoader timelineLoader;
         HikariDataSource dataSource = null;
 
-        if (PostgresConfig.isPostgresEnabled()) {
+        boolean postgresMode = PostgresConfig.isPostgresEnabled();
+        boolean associativeEnabled = PostgresConfig.isAssociativeEnabled(postgresMode);
+
+        if (postgresMode) {
             PostgresConfig pgConfig = PostgresConfig.fromEnvironment();
             dataSource = PostgresDataSourceFactory.create(pgConfig);
             PostgresMemoryRepository pgRepo = new PostgresMemoryRepository(dataSource, pgConfig);
@@ -143,7 +146,8 @@ public final class MemoryRuntime implements AutoCloseable {
                 recallEngine,
                 associativeMemory,
                 recallPipeline,
-                dataDir.resolve("keyword-index.jsonl")
+                postgresMode ? null : dataDir.resolve("keyword-index.jsonl"),
+                associativeEnabled
         );
         return new MemoryRuntime(service, dataSource);
     }

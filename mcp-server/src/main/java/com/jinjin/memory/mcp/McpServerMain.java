@@ -6,7 +6,9 @@ import com.jinjin.memory.application.MemoryRuntime;
 import com.jinjin.memory.mcp.core.McpProtocolHandler;
 import com.jinjin.memory.mcp.core.McpToolRegistry;
 import com.jinjin.memory.mcp.tools.MemoryAddTool;
+import com.jinjin.memory.mcp.tools.MemoryForgetTool;
 import com.jinjin.memory.mcp.tools.MemoryRecallTool;
+import com.jinjin.memory.mcp.tools.MemoryRecentTool;
 import com.jinjin.memory.mcp.tools.MemoryStatsTool;
 import com.jinjin.memory.mcp.tools.MemoryTimelineTool;
 
@@ -38,6 +40,8 @@ public final class McpServerMain {
                     new MemoryAddTool(engine),
                     new MemoryRecallTool(engine),
                     new MemoryTimelineTool(engine),
+                    new MemoryRecentTool(engine),
+                    new MemoryForgetTool(engine),
                     new MemoryStatsTool(engine)
             ));
             McpProtocolHandler handler = new McpProtocolHandler(registry, mapper);

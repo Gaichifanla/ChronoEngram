@@ -17,10 +17,10 @@ logger = logging.getLogger(__name__)
 
 _MODEL: SentenceTransformer | None = None
 _BACKEND: str = "unknown"
-_DIM: int = 384
+_DIM: int = 512
 
 
-def _hash_embedding(text: str, dim: int = 384) -> list[float]:
+def _hash_embedding(text: str, dim: int = 512) -> list[float]:
     """无模型时的确定性回退，仅用于联调；语义质量弱于真实 embedding。"""
     digest = hashlib.sha256(text.encode("utf-8")).digest()
     values = []
@@ -39,7 +39,7 @@ def _load_transformer() -> SentenceTransformer | None:
     global _MODEL, _BACKEND, _DIM
     if settings.embedding_backend == "none":
         _BACKEND = "hash"
-        _DIM = 384
+        _DIM = 512
         return None
     try:
         from sentence_transformers import SentenceTransformer
@@ -54,7 +54,7 @@ def _load_transformer() -> SentenceTransformer | None:
     except Exception as exc:
         logger.warning("Failed to load embedding model, using hash fallback: %s", exc)
         _BACKEND = "hash"
-        _DIM = 384
+        _DIM = 512
         return None
 
 
