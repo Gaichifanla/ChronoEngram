@@ -18,6 +18,7 @@
       --amber: #fbbf24;
       --red: #f87171;
       --purple: #a78bfa;
+      --cyan: #38bdf8;
       --radius: 12px;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -28,10 +29,10 @@
       min-height: 100vh;
       line-height: 1.55;
     }
-    .container { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
+    .container { max-width: 1240px; margin: 0 auto; padding: 24px 20px 60px; }
     header {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 14px; margin-bottom: 22px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+      gap: 14px; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
     }
     .brand { display: flex; align-items: center; gap: 12px; }
     .logo {
@@ -53,19 +54,19 @@
     .dot.off { background: var(--amber); }
 
     .stats-grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-      gap: 12px; margin-bottom: 22px;
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px; margin-bottom: 20px;
     }
     .stat-card {
       background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 15px 18px;
+      padding: 14px 18px;
     }
     .stat-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-    .stat-value { font-size: 26px; font-weight: 700; letter-spacing: -0.5px; }
+    .stat-value { font-size: 24px; font-weight: 700; letter-spacing: -0.5px; }
     .stat-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
 
     .tabs {
-      display: flex; gap: 8px; margin-bottom: 18px;
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px;
       border-bottom: 1px solid var(--border); padding-bottom: 10px;
     }
     .tab {
@@ -85,7 +86,7 @@
       background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
       padding: 18px 20px; margin-bottom: 16px;
     }
-    .card h2 { font-size: 15px; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; }
+    .card h2 { font-size: 15px; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
     .two-col { display: grid; grid-template-columns: 380px 1fr; gap: 16px; align-items: start; }
     @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
 
@@ -107,7 +108,7 @@
     button.btn:hover { background: var(--accent-hover); }
     button.btn-ghost {
       background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-      padding: 6px 11px; font-size: 12px; border-radius: 7px; cursor: pointer;
+      padding: 6px 11px; font-size: 12px; border-radius: 7px; cursor: pointer; white-space: nowrap;
     }
     button.btn-ghost:hover { border-color: var(--accent); }
     button.btn-danger {
@@ -116,6 +117,97 @@
     }
     button.btn-danger:hover { background: rgba(248, 113, 113, 0.24); }
 
+    .tag {
+      font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 6px;
+      background: rgba(99, 140, 255, 0.18); color: #9db8ff; display: inline-flex; align-items: center; gap: 4px;
+    }
+    .tag.CORRECTION { background: rgba(52, 211, 153, 0.18); color: var(--green); }
+    .tag.UPDATE { background: rgba(167, 139, 250, 0.2); color: var(--purple); }
+    .tag.CONFIRMATION { background: rgba(56, 189, 248, 0.2); color: var(--cyan); }
+    .tag.topic-link { cursor: pointer; background: rgba(255, 255, 255, 0.08); color: var(--text); font-weight: 500; }
+    .tag.topic-link:hover { background: var(--accent); color: #fff; }
+    .ptr-btn {
+      font-size: 11.5px; padding: 3px 9px; border-radius: 999px; cursor: pointer;
+      border: 1px solid var(--border); background: rgba(99, 140, 255, 0.12); color: #bfd2ff;
+      display: inline-flex; align-items: center; gap: 4px; transition: all 0.15s ease;
+    }
+    .ptr-btn:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .ptr-btn.prev { background: rgba(167, 139, 250, 0.14); color: #ddd6fe; border-color: rgba(167, 139, 250, 0.35); }
+    .ptr-btn.next { background: rgba(52, 211, 153, 0.14); color: #a7f3d0; border-color: rgba(52, 211, 153, 0.35); }
+
+    /* Explorer: Timeline SVG Canvas */
+    .timeline-canvas-wrap {
+      position: relative; overflow-x: auto; overflow-y: hidden;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px 18px; margin-bottom: 14px;
+    }
+    .timeline-stage { position: relative; min-height: 220px; }
+    .timeline-svg { position: absolute; top: 0; left: 0; pointer-events: none; overflow: visible; }
+    .tl-card {
+      position: absolute; top: 96px; width: 210px;
+      background: var(--panel-2); border: 1.5px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; cursor: pointer; transition: all 0.18s ease;
+    }
+    .tl-card:hover { border-color: var(--accent); transform: translateY(-2px); }
+    .tl-card.selected {
+      border-color: var(--cyan); background: #1c2a54;
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.25);
+    }
+    .tl-card.related-prev { border-color: var(--purple); box-shadow: 0 0 0 2px rgba(167, 139, 250, 0.25); }
+    .tl-card.related-next { border-color: var(--green); box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.25); }
+    .tl-card.superseded { opacity: 0.72; border-style: dashed; }
+    .tl-date { font-size: 11px; color: var(--cyan); font-weight: 600; margin-bottom: 4px; }
+    .tl-snippet {
+      font-size: 12.5px; color: var(--text); margin-top: 5px;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--muted); }
+    .legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .legend i { width: 14px; height: 3px; display: inline-block; border-radius: 2px; }
+
+    /* Inspector bar */
+    .inspector {
+      background: linear-gradient(135deg, #162145, #121933);
+      border: 1px solid var(--accent); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px;
+    }
+    .inspector-title { font-size: 13px; color: var(--cyan); font-weight: 700; margin-bottom: 6px; display: flex; justify-content: space-between; }
+    .inspector-pointers { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
+
+    /* Tree Explorer */
+    .tree-root { list-style: none; padding-left: 0; }
+    .tree-branch {
+      position: relative; margin-bottom: 10px;
+      border-left: 2px solid var(--border); padding-left: 16px; margin-left: 8px;
+    }
+    .tree-root > .tree-branch { border-left: none; padding-left: 0; margin-left: 0; }
+    .tree-summary {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 14px; cursor: pointer; user-select: none; transition: border-color 0.15s;
+    }
+    .tree-summary:hover { border-color: var(--accent); }
+    .tree-summary.schema { background: linear-gradient(90deg, rgba(99,140,255,0.16), var(--panel-2)); border-color: rgba(99,140,255,0.4); }
+    .tree-summary.theme { background: rgba(167,139,250,0.09); border-color: rgba(167,139,250,0.3); }
+    .tree-summary.topic { background: rgba(52,211,153,0.08); border-color: rgba(52,211,153,0.32); }
+    .tree-children { margin-top: 8px; }
+    .tree-children.collapsed { display: none; }
+    .tree-leaf {
+      position: relative; background: var(--bg); border: 1px solid var(--border);
+      border-radius: 9px; padding: 11px 14px; margin: 8px 0 8px 18px;
+      transition: all 0.15s ease;
+    }
+    .tree-leaf::before {
+      content: ""; position: absolute; left: -18px; top: 20px; width: 16px; height: 2px; background: var(--border);
+    }
+    .tree-leaf.selected {
+      border-color: var(--cyan); background: #141f42;
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25);
+    }
+    .tree-leaf.superseded { opacity: 0.78; border-left: 3px solid var(--amber); }
+    .tree-leaf.CORRECTION { border-left: 3px solid var(--green); }
+    .chevron { display: inline-block; width: 14px; color: var(--muted); font-weight: 700; }
+
+    /* Shared cards */
     .mem-item {
       background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
       padding: 14px 16px; margin-bottom: 10px;
@@ -123,39 +215,17 @@
     .mem-item.correction { border-left: 3px solid var(--green); }
     .mem-item.superseded { opacity: 0.78; border-left: 3px solid var(--amber); }
     .mem-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
-    .mem-content { font-size: 14.5px; margin-bottom: 8px; word-break: break-word; }
+    .mem-content { font-size: 14px; margin-bottom: 8px; word-break: break-word; }
     .mem-meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; }
-    .tag {
-      font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 6px;
-      background: rgba(99, 140, 255, 0.18); color: #9db8ff;
-    }
-    .tag.CORRECTION { background: rgba(52, 211, 153, 0.18); color: var(--green); }
-    .tag.UPDATE { background: rgba(167, 139, 250, 0.2); color: var(--purple); }
-    .tag.CONFIRMATION { background: rgba(99, 140, 255, 0.22); color: #93c5fd; }
-    .tag.topic-link { cursor: pointer; background: rgba(255, 255, 255, 0.08); color: var(--text); font-weight: 500; }
-    .tag.topic-link:hover { background: var(--accent); color: #fff; }
     .warn-box {
       margin-top: 8px; padding: 8px 11px; border-radius: 8px; font-size: 12.5px;
       background: rgba(251, 191, 36, 0.12); border: 1px solid rgba(251, 191, 36, 0.35); color: #fde68a;
     }
     .reason-box { margin-top: 6px; font-size: 12px; color: var(--muted); }
-
     .budget-bar-wrap { margin: 12px 0 16px; }
     .budget-meta { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); margin-bottom: 6px; }
     .budget-bar { height: 8px; background: var(--bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
     .budget-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.25s ease; }
-
-    .timeline-list { position: relative; padding-left: 24px; }
-    .timeline-list::before {
-      content: ""; position: absolute; left: 8px; top: 8px; bottom: 8px; width: 2px; background: var(--border);
-    }
-    .tl-node { position: relative; margin-bottom: 14px; }
-    .tl-node::before {
-      content: ""; position: absolute; left: -21px; top: 16px; width: 12px; height: 12px;
-      border-radius: 50%; background: var(--accent); border: 2px solid var(--bg);
-    }
-    .tl-node.CORRECTION::before { background: var(--green); }
-    .tl-node.UPDATE::before { background: var(--purple); }
 
     .empty { text-align: center; padding: 28px; color: var(--muted); font-size: 13.5px; }
     .toast {
@@ -172,7 +242,7 @@
         <div class="logo">CE</div>
         <div>
           <h1>ChronoEngram · 时忆控制台</h1>
-          <p>双时间不可变记忆库 · ContextPack 预算召回 · 认知演进时间轴</p>
+          <p>时序关联指针 · 分层记忆树（总结分叉 → 叶子原文） · ContextPack 预算召回</p>
         </div>
       </div>
       <div class="badges">
@@ -207,13 +277,50 @@
     </section>
 
     <nav class="tabs">
-      <button class="tab active" data-tab="recall" onclick="switchTab('recall')">🔍 ContextPack 召回实验室</button>
+      <button class="tab active" data-tab="explorer" onclick="switchTab('explorer')">🌳 时序树与指针视图</button>
+      <button class="tab" data-tab="recall" onclick="switchTab('recall')">🔍 ContextPack 召回实验室</button>
       <button class="tab" data-tab="manage" onclick="switchTab('manage')">✍️ 写入与最近记忆</button>
-      <button class="tab" data-tab="timeline" onclick="switchTab('timeline')">🕒 主题演进时间轴</button>
     </nav>
 
-    <!-- Tab 1: Recall Playground -->
-    <section id="tab-recall" class="panel-section active">
+    <!-- Tab 1: Timeline Pointer SVG + Hierarchical Tree Explorer -->
+    <section id="tab-explorer" class="panel-section active">
+      <div class="card">
+        <h2>
+          <span>沿着时间线查看节点与前后关联指针</span>
+          <div class="legend">
+            <span><i style="background:#34d399"></i>CORRECTS (更正)</span>
+            <span><i style="background:#38bdf8"></i>CONFIRMS (确认)</span>
+            <span><i style="background:#a78bfa"></i>UPDATES (更新)</span>
+            <span><i style="background:#64748b"></i>SAME_TOPIC (同主题)</span>
+          </div>
+        </h2>
+        <div class="row" style="margin-bottom: 12px;">
+          <input id="explorerFilter" placeholder="按主题或关键词过滤（留空查看当前命名空间全量时间线与记忆树）" onkeydown="if(event.key==='Enter') loadExplorer()" />
+          <button class="btn" style="flex:0 0 auto;" onclick="loadExplorer()">加载视图</button>
+          <button class="btn-ghost" style="flex:0 0 auto;" onclick="document.getElementById('explorerFilter').value='';loadExplorer()">显示全部</button>
+        </div>
+
+        <div id="timelineCanvasWrap" class="timeline-canvas-wrap">
+          <div class="empty">加载时间线指针中...</div>
+        </div>
+
+        <div id="nodeInspector"></div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>分层记忆树（分叉节点 = 总结与分类 · 叶子节点 = 具体记忆内容与前后指针）</span>
+          <div style="display:flex;gap:8px;">
+            <button class="btn-ghost" onclick="toggleAllTree(false)">全部展开</button>
+            <button class="btn-ghost" onclick="toggleAllTree(true)">全部折叠</button>
+          </div>
+        </h2>
+        <div id="treeContainer"><div class="empty">加载记忆树中...</div></div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Recall Playground -->
+    <section id="tab-recall" class="panel-section">
       <div class="card">
         <h2>模拟大模型调用 memory_recall（ContextPack 预算打包）</h2>
         <div class="row" style="margin-bottom: 10px;">
@@ -234,7 +341,7 @@
       <div id="recallOutput"></div>
     </section>
 
-    <!-- Tab 2: Add & Recent -->
+    <!-- Tab 3: Add & Recent -->
     <section id="tab-manage" class="panel-section">
       <div class="two-col">
         <div class="card">
@@ -273,23 +380,22 @@
         </div>
       </div>
     </section>
-
-    <!-- Tab 3: Timeline -->
-    <section id="tab-timeline" class="panel-section">
-      <div class="card">
-        <h2>查看同一主题的认知演进时间轴</h2>
-        <div class="row">
-          <input id="timelineTopic" placeholder="输入主题关键词，例如：订单服务迁移 / 张三离职" onkeydown="if(event.key==='Enter') runTimeline()" />
-          <button class="btn" style="flex: 0 0 auto;" onclick="runTimeline()">查看时间轴</button>
-        </div>
-      </div>
-      <div id="timelineOutput"></div>
-    </section>
   </div>
 
   <div class="toast" id="toast"></div>
 
   <script>
+    let explorerData = null;
+    let selectedEventId = null;
+
+    const REL_COLORS = {
+      CORRECTS: '#34d399',
+      CONFIRMS: '#38bdf8',
+      UPDATES: '#a78bfa',
+      RECALLS: '#fbbf24',
+      SAME_TOPIC: '#64748b'
+    };
+
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
@@ -304,6 +410,13 @@
       return isNaN(d) ? iso : d.toLocaleString('zh-CN', { hour12: false });
     }
 
+    function fmtShortDate(iso) {
+      if (!iso) return '-';
+      const d = new Date(iso);
+      if (isNaN(d)) return iso;
+      return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+    }
+
     function esc(str) {
       return String(str ?? '').replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
     }
@@ -311,13 +424,14 @@
     function switchTab(name) {
       document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
       document.querySelectorAll('.panel-section').forEach(s => s.classList.toggle('active', s.id === 'tab-' + name));
+      if (name === 'explorer') loadExplorer();
       if (name === 'manage') loadRecent();
     }
 
-    function jumpTimeline(topic) {
-      switchTab('timeline');
-      document.getElementById('timelineTopic').value = topic;
-      runTimeline();
+    function jumpToTopicExplorer(topic) {
+      switchTab('explorer');
+      document.getElementById('explorerFilter').value = topic;
+      loadExplorer();
     }
 
     async function loadStats() {
@@ -335,6 +449,271 @@
       document.getElementById('statLinks').textContent = s.graphLinks;
     }
 
+    async function loadExplorer() {
+      const topic = document.getElementById('explorerFilter').value.trim();
+      const url = '/api/explorer?limit=80' + (topic ? '&topic=' + encodeURIComponent(topic) : '');
+      const res = await fetch(url);
+      explorerData = await res.json();
+      if (explorerData.timeline.length > 0) {
+        if (!selectedEventId || !explorerData.timeline.some(n => n.eventId === selectedEventId)) {
+          selectedEventId = explorerData.timeline[explorerData.timeline.length - 1].eventId;
+        }
+      } else {
+        selectedEventId = null;
+      }
+      renderTimelineCanvas();
+      renderNodeInspector();
+      renderTree();
+    }
+
+    function selectNode(eventId, scrollToLeaf = false) {
+      selectedEventId = eventId;
+      renderTimelineCanvas();
+      renderNodeInspector();
+      document.querySelectorAll('.tree-leaf').forEach(el => {
+        el.classList.toggle('selected', el.dataset.eventId === eventId);
+      });
+      const card = document.querySelector(`.tl-card[data-event-id="${eventId}"]`);
+      if (card) card.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+      if (scrollToLeaf) {
+        const leaf = document.querySelector(`.tree-leaf[data-event-id="${eventId}"]`);
+        if (leaf) {
+          let parent = leaf.parentElement;
+          while (parent) {
+            if (parent.classList && parent.classList.contains('tree-children')) {
+              parent.classList.remove('collapsed');
+            }
+            parent = parent.parentElement;
+          }
+          leaf.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+    }
+
+    function renderTimelineCanvas() {
+      const wrap = document.getElementById('timelineCanvasWrap');
+      const nodes = explorerData?.timeline || [];
+      const pointers = explorerData?.pointers || [];
+      if (!nodes.length) {
+        wrap.innerHTML = '<div class="empty">当前命名空间还没有记忆节点，先去「✍️ 写入与最近记忆」里添加几条吧。</div>';
+        return;
+      }
+
+      const cardW = 210;
+      const gap = 44;
+      const padX = 24;
+      const stageW = Math.max(760, padX * 2 + nodes.length * cardW + (nodes.length - 1) * gap);
+      const posById = {};
+      nodes.forEach((n, idx) => {
+        posById[n.eventId] = { x: padX + idx * (cardW + gap), cx: padX + idx * (cardW + gap) + cardW / 2, idx };
+      });
+
+      const prevSet = new Set();
+      const nextSet = new Set();
+      pointers.forEach(p => {
+        if (p.to === selectedEventId) prevSet.add(p.from);
+        if (p.from === selectedEventId) nextSet.add(p.to);
+      });
+
+      let svgPaths = `
+        <defs>
+          ${Object.entries(REL_COLORS).map(([k, color]) => `
+            <marker id="arrow-${k}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="${color}" />
+            </marker>
+          `).join('')}
+        </defs>
+      `;
+
+      // Base horizontal time axis line
+      const axisY = 148;
+      svgPaths += `<line x1="${padX}" y1="${axisY}" x2="${stageW - padX}" y2="${axisY}" stroke="#27345f" stroke-width="2" stroke-dasharray="4 4" />`;
+
+      // Curved pointer arcs above cards
+      pointers.forEach((p, idx) => {
+        const a = posById[p.from];
+        const b = posById[p.to];
+        if (!a || !b) return;
+        const isActive = p.from === selectedEventId || p.to === selectedEventId;
+        const color = REL_COLORS[p.type] || '#638cff';
+        const span = Math.abs(b.idx - a.idx);
+        const arcH = Math.min(82, 28 + span * 20 + (idx % 2) * 10);
+        const x1 = a.cx;
+        const x2 = b.cx;
+        const y = 94;
+        const ctrlY = y - arcH;
+        const midX = (x1 + x2) / 2;
+        const midY = y - arcH * 0.56;
+        const opacity = selectedEventId ? (isActive ? 1.0 : 0.25) : 0.85;
+        const width = isActive ? 2.6 : 1.7;
+        svgPaths += `
+          <path d="M ${x1} ${y} Q ${midX} ${ctrlY} ${x2} ${y}" fill="none" stroke="${color}"
+                stroke-width="${width}" opacity="${opacity}" marker-end="url(#arrow-${p.type in REL_COLORS ? p.type : 'SAME_TOPIC'})" />
+          <rect x="${midX - 30}" y="${midY - 9}" width="60" height="16" rx="4" fill="#0b1020" opacity="${opacity}" />
+          <text x="${midX}" y="${midY + 3}" text-anchor="middle" fill="${color}" font-size="10" font-weight="700" opacity="${opacity}">${esc(p.type)}</text>
+        `;
+      });
+
+      const cardsHtml = nodes.map(n => {
+        const pos = posById[n.eventId];
+        const cls = [
+          'tl-card',
+          n.eventId === selectedEventId ? 'selected' : '',
+          prevSet.has(n.eventId) ? 'related-prev' : '',
+          nextSet.has(n.eventId) ? 'related-next' : '',
+          n.superseded ? 'superseded' : ''
+        ].filter(Boolean).join(' ');
+        return `
+          <div class="${cls}" data-event-id="${esc(n.eventId)}" style="left:${pos.x}px;" onclick="selectNode('${esc(n.eventId)}', true)">
+            <div class="tl-date">📅 ${fmtShortDate(n.occurredStart)}</div>
+            <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+              <span class="tag ${esc(n.eventType)}">${esc(n.eventType)}</span>
+              ${n.topicKey ? `<span class="tag topic-link" onclick="event.stopPropagation();jumpToTopicExplorer('${esc(n.topicKey)}')">#${esc(n.topicKey)}</span>` : ''}
+            </div>
+            <div class="tl-snippet">${esc(n.content)}</div>
+          </div>
+        `;
+      }).join('');
+
+      wrap.innerHTML = `
+        <div class="timeline-stage" style="width:${stageW}px;height:218px;">
+          <svg class="timeline-svg" width="${stageW}" height="218">${svgPaths}</svg>
+          ${cardsHtml}
+        </div>
+      `;
+    }
+
+    function renderNodeInspector() {
+      const box = document.getElementById('nodeInspector');
+      const node = (explorerData?.timeline || []).find(n => n.eventId === selectedEventId);
+      if (!node) { box.innerHTML = ''; return; }
+
+      const prevBtns = (node.prevPointers || []).map(p =>
+        `<button class="ptr-btn prev" onclick="selectNode('${esc(p.from)}', true)">⬅ 前驱 [${esc(p.type)}] · ${esc(p.from.slice(-6))}</button>`
+      ).join('');
+      const nextBtns = (node.nextPointers || []).map(p =>
+        `<button class="ptr-btn next" onclick="selectNode('${esc(p.to)}', true)">➡ 后继 [${esc(p.type)}] · ${esc(p.to.slice(-6))}</button>`
+      ).join('');
+
+      box.innerHTML = `
+        <div class="inspector">
+          <div class="inspector-title">
+            <span>🎯 当前聚焦节点 · ${esc(node.eventId)}</span>
+            <span class="tag ${esc(node.eventType)}">${esc(node.eventType)}</span>
+          </div>
+          <div class="mem-content" style="margin-bottom:6px;">${esc(node.content)}</div>
+          <div class="mem-meta">
+            <span>路径：${esc(node.schemaLabel)} → ${esc(node.themeLabel)} → #${esc(node.topicKey || '未归类')}</span>
+            <span>发生：<strong>${fmtTime(node.occurredStart)}</strong></span>
+            <span>得知：${fmtTime(node.learnedAt)}</span>
+            <span>置信度：${Number(node.confidence).toFixed(2)}</span>
+          </div>
+          <div class="inspector-pointers">
+            <span style="font-size:12px;color:var(--muted);">关联指针：</span>
+            ${prevBtns || '<span style="font-size:12px;color:var(--muted);">无前驱（时间轴起点）</span>'}
+            ${nextBtns || '<span style="font-size:12px;color:var(--muted);">无后继（当前最新节点）</span>'}
+            ${node.superseded && node.supersededByEventId ? `<button class="ptr-btn next" onclick="selectNode('${esc(node.supersededByEventId)}', true)">⚡ 跳到最新更正 (${esc(node.supersededByEventId.slice(-6))})</button>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    function toggleBranch(btn) {
+      const children = btn.nextElementSibling;
+      if (!children) return;
+      const collapsed = children.classList.toggle('collapsed');
+      const chev = btn.querySelector('.chevron');
+      if (chev) chev.textContent = collapsed ? '▸' : '▾';
+    }
+
+    function toggleAllTree(collapse) {
+      document.querySelectorAll('#treeContainer .tree-children').forEach(el => el.classList.toggle('collapsed', collapse));
+      document.querySelectorAll('#treeContainer .chevron').forEach(el => { el.textContent = collapse ? '▸' : '▾'; });
+    }
+
+    function renderTree() {
+      const container = document.getElementById('treeContainer');
+      const tree = explorerData?.tree || [];
+      if (!tree.length) {
+        container.innerHTML = '<div class="empty">暂无树状记忆节点。</div>';
+        return;
+      }
+
+      container.innerHTML = `<div class="tree-root">${tree.map(schema => `
+        <div class="tree-branch">
+          <div class="tree-summary schema" onclick="toggleBranch(this)">
+            <div>
+              <span class="chevron">▾</span>
+              <strong>🌳 [SCHEMA] ${esc(schema.label)}</strong>
+              <div style="font-size:12px;color:var(--muted);margin-left:18px;">总结：${esc(schema.summary)}</div>
+            </div>
+            <span class="pill">${schema.count} 条</span>
+          </div>
+          <div class="tree-children">
+            ${schema.children.map(theme => `
+              <div class="tree-branch">
+                <div class="tree-summary theme" onclick="toggleBranch(this)">
+                  <div>
+                    <span class="chevron">▾</span>
+                    <strong>🌿 [THEME] ${esc(theme.label)}</strong>
+                    <div style="font-size:12px;color:var(--muted);margin-left:18px;">分叉总结：${esc(theme.summary)}</div>
+                  </div>
+                  <span class="pill">${theme.count} 条</span>
+                </div>
+                <div class="tree-children">
+                  ${theme.children.map(topic => `
+                    <div class="tree-branch">
+                      <div class="tree-summary topic" onclick="toggleBranch(this)">
+                        <div>
+                          <span class="chevron">▾</span>
+                          <strong>🔖 [TOPIC] ${esc(topic.label)}</strong>
+                          ${topic.hasCorrection ? '<span class="tag CORRECTION" style="margin-left:6px;">含最新更正</span>' : ''}
+                          <div style="font-size:12.5px;color:#cbd5e1;margin-left:18px;margin-top:2px;">节点总结：${esc(topic.summary)}</div>
+                        </div>
+                        <span class="pill">${topic.count} 叶子</span>
+                      </div>
+                      <div class="tree-children">
+                        ${topic.leaves.map(leaf => {
+                          const prevHtml = (leaf.prevPointers || []).map(p =>
+                            `<button class="ptr-btn prev" onclick="event.stopPropagation();selectNode('${esc(p.from)}', true)">⬅ ${esc(p.type)} · ${esc(p.from.slice(-6))}</button>`
+                          ).join('');
+                          const nextHtml = (leaf.nextPointers || []).map(p =>
+                            `<button class="ptr-btn next" onclick="event.stopPropagation();selectNode('${esc(p.to)}', true)">➡ ${esc(p.type)} · ${esc(p.to.slice(-6))}</button>`
+                          ).join('');
+                          return `
+                            <div class="tree-leaf ${esc(leaf.eventType)} ${leaf.superseded ? 'superseded' : ''} ${leaf.eventId === selectedEventId ? 'selected' : ''}"
+                                 data-event-id="${esc(leaf.eventId)}" onclick="selectNode('${esc(leaf.eventId)}', false)">
+                              <div class="mem-head">
+                                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                                  <span style="font-size:12px;">🍃</span>
+                                  <span class="tag ${esc(leaf.eventType)}">${esc(leaf.eventType)}</span>
+                                  <span style="font-size:11px;color:var(--muted);">ID: ${esc(leaf.eventId)}</span>
+                                  ${leaf.superseded ? '<span class="tag" style="background:rgba(251,191,36,0.2);color:#fde68a;">已被更正</span>' : ''}
+                                </div>
+                                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                                  ${prevHtml}${nextHtml}
+                                </div>
+                              </div>
+                              <div class="mem-content" style="margin-bottom:5px;">${esc(leaf.content)}</div>
+                              <div class="mem-meta">
+                                <span>发生：${fmtTime(leaf.occurredStart)}</span>
+                                <span>得知：${fmtTime(leaf.learnedAt)}</span>
+                                <span>来源：${esc(leaf.source)}</span>
+                              </div>
+                            </div>
+                          `;
+                        }).join('')}
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `).join('')}</div>`;
+    }
+
     async function loadRecent() {
       const box = document.getElementById('recentList');
       const res = await fetch('/api/recent?limit=30');
@@ -348,7 +727,7 @@
           <div class="mem-head">
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
               <span class="tag ${esc(m.eventType)}">${esc(m.eventType)}</span>
-              ${m.topicKey ? `<span class="tag topic-link" onclick="jumpTimeline('${esc(m.topicKey)}')" title="点击查看主题时间轴"># ${esc(m.topicKey)}</span>` : ''}
+              ${m.topicKey ? `<span class="tag topic-link" onclick="jumpToTopicExplorer('${esc(m.topicKey)}')" title="在时序树中查看"># ${esc(m.topicKey)}</span>` : ''}
               <span style="font-size:11px;color:var(--muted);">ID: ${esc(m.eventId)}</span>
             </div>
             <button class="btn-danger" onclick="forgetMemory('${esc(m.eventId)}')">遗忘</button>
@@ -410,7 +789,7 @@
       const out = document.getElementById('recallOutput');
 
       if (pack.abstained || !pack.selectedMemories.length) {
-        out.innerHTML = `<div class="card"><div class="empty">🛡️ <strong>低证据拒答（Abstained = true）</strong><br/>当前记忆库中没有足够证据支撑「${esc(pack.cue)}」，已返回空 ContextPack（0 tokens），防止大模型产生幻觉。</div></div>`;
+        out.innerHTML = `<div class="card"><div class="empty">🛡️ <strong>低证据拒答（Abstained = true）</strong><br/>当前记忆库中没有足够证据支撑「${esc(pack.cue)}」，已返回空 ContextPack（0 tokens）。</div></div>`;
         return;
       }
 
@@ -434,7 +813,7 @@
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                   <strong>#${idx + 1}</strong>
                   <span class="tag ${esc(m.eventType)}">${esc(m.eventType)}</span>
-                  ${m.topicKey ? `<span class="tag topic-link" onclick="jumpTimeline('${esc(m.topicKey)}')"># ${esc(m.topicKey)}</span>` : ''}
+                  ${m.topicKey ? `<span class="tag topic-link" onclick="jumpToTopicExplorer('${esc(m.topicKey)}')"># ${esc(m.topicKey)}</span>` : ''}
                 </div>
                 <span style="font-size:12px;color:var(--muted);">score=${m.score} · ~${m.estimatedTokens} tokens</span>
               </div>
@@ -453,46 +832,9 @@
       `;
     }
 
-    async function runTimeline() {
-      const topic = document.getElementById('timelineTopic').value.trim();
-      if (!topic) { showToast('请输入主题关键词'); return; }
-      const res = await fetch('/api/timeline?topic=' + encodeURIComponent(topic));
-      const data = await res.json();
-      const out = document.getElementById('timelineOutput');
-      if (!data.entries || !data.entries.length) {
-        out.innerHTML = `<div class="card"><div class="empty">未找到与「${esc(topic)}」相关的时间轴记录。</div></div>`;
-        return;
-      }
-      out.innerHTML = `
-        <div class="card">
-          <h2>主题「${esc(data.topic)}」演进时间轴（共 ${data.count} 条事件）</h2>
-          <div class="timeline-list">
-            ${data.entries.map(e => `
-              <div class="tl-node ${esc(e.eventType)}">
-                <div class="mem-item ${e.eventType === 'CORRECTION' ? 'correction' : ''}">
-                  <div class="mem-head">
-                    <div style="display:flex;gap:8px;align-items:center;">
-                      <span class="tag ${esc(e.eventType)}">${esc(e.eventType)}</span>
-                      <span class="pill" style="padding:2px 8px;">关系: ${esc(e.relationToPrevious)}</span>
-                    </div>
-                    <span style="font-size:11px;color:var(--muted);">ID: ${esc(e.eventId)}</span>
-                  </div>
-                  <div class="mem-content">${esc(e.content)}</div>
-                  <div class="mem-meta">
-                    <span>发生时间：<strong>${fmtTime(e.occurredStart)}</strong></span>
-                    <span>得知时间：${fmtTime(e.learnedAt)}</span>
-                    <span>置信度：${Number(e.confidence).toFixed(2)}</span>
-                  </div>
-                </div>
-              </div>
-            `).join('')}
-          </div>
-        </div>
-      `;
-    }
-
     function refreshAll() {
       loadStats();
+      loadExplorer();
       loadRecent();
     }
 

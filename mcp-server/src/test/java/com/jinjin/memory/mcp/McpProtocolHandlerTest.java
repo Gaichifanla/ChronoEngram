@@ -8,6 +8,7 @@ import com.jinjin.memory.domain.AddMemoryRequest;
 import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.EventType;
 import com.jinjin.memory.domain.MemoryEvent;
+import com.jinjin.memory.domain.MemoryEventRelation;
 import com.jinjin.memory.domain.MemoryStats;
 import com.jinjin.memory.domain.RecallRequest;
 import com.jinjin.memory.domain.SelectedMemory;
@@ -157,6 +158,7 @@ class McpProtocolHandlerTest {
             }
 
             @Override public List<TimelineEntry> timeline(String topic) { return List.of(); }
+            @Override public List<MemoryEventRelation> relations() { return List.of(); }
             @Override public List<MemoryEvent> recent(int limit) { return List.of(); }
             @Override public Optional<MemoryEvent> findByPrefix(String idPrefix) { return Optional.empty(); }
             @Override public boolean deleteByPrefix(String idPrefix) { return "e1".equals(idPrefix); }

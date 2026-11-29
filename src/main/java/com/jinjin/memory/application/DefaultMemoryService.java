@@ -383,6 +383,11 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     }
 
     @Override
+    public List<MemoryEventRelation> relations() throws IOException {
+        return timelineIndexer.relations();
+    }
+
+    @Override
     public Optional<MemoryEvent> findByPrefix(String idPrefix) throws IOException {
         return repository.findByIdPrefix(idPrefix);
     }

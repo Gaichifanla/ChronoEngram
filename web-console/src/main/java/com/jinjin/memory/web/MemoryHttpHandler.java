@@ -9,6 +9,7 @@ import com.jinjin.memory.domain.AddMemoryRequest;
 import com.jinjin.memory.domain.ContextPack;
 import com.jinjin.memory.domain.EventType;
 import com.jinjin.memory.domain.MemoryEvent;
+import com.jinjin.memory.domain.MemoryEventRelation;
 import com.jinjin.memory.domain.MemoryStats;
 import com.jinjin.memory.domain.RecallRequest;
 import com.jinjin.memory.domain.SelectedMemory;
@@ -21,10 +22,15 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Clean JSON REST API handler exposing {@link MemoryEngine} to the Web Console.
@@ -84,6 +90,8 @@ public final class MemoryHttpHandler {
                 handleRecall(exchange);
             } else if ("GET".equals(method) && "/api/timeline".equals(path)) {
                 handleTimeline(exchange, query.getOrDefault("topic", ""));
+            } else if ("GET".equals(method) && "/api/explorer".equals(path)) {
+                handleExplorer(exchange, query.getOrDefault("topic", ""), parseInt(query.get("limit"), 80));
             } else {
                 sendJson(exchange, 404, Map.of("error", "Endpoint not found: " + method + " " + path));
             }
@@ -170,6 +178,154 @@ public final class MemoryHttpHandler {
                 .map(MemoryHttpHandler::toTimelineDto)
                 .toList();
         sendJson(exchange, 200, Map.of("topic", topic.trim(), "count", entries.size(), "entries", entries));
+    }
+
+    private void handleExplorer(HttpExchange exchange, String topicFilter, int limit) throws IOException {
+        List<MemoryEvent> events = engine.recent(Math.max(1, Math.min(200, limit)));
+        String filter = topicFilter == null ? "" : topicFilter.trim().toLowerCase(Locale.ROOT);
+        if (!filter.isBlank()) {
+            events = events.stream()
+                    .filter(e -> e.topicKey().toLowerCase(Locale.ROOT).contains(filter)
+                            || e.content().toLowerCase(Locale.ROOT).contains(filter))
+                    .toList();
+        }
+
+        List<MemoryEvent> ordered = events.stream()
+                .sorted(Comparator.comparing((MemoryEvent e) -> e.occurredTime().start())
+                        .thenComparing(MemoryEvent::learnedAt))
+                .toList();
+
+        Set<String> idSet = new HashSet<>();
+        for (MemoryEvent e : ordered) {
+            idSet.add(e.id());
+        }
+
+        // Directed pointers from stored timeline relations
+        List<Map<String, Object>> pointers = new ArrayList<>();
+        Map<String, List<Map<String, Object>>> prevMap = new HashMap<>();
+        Map<String, List<Map<String, Object>>> nextMap = new HashMap<>();
+        Set<String> seenEdges = new HashSet<>();
+
+        for (MemoryEventRelation rel : engine.relations()) {
+            if (!idSet.contains(rel.fromEventId()) || !idSet.contains(rel.toEventId())) {
+                continue;
+            }
+            String edgeKey = rel.fromEventId() + "->" + rel.toEventId();
+            if (!seenEdges.add(edgeKey)) {
+                continue;
+            }
+            Map<String, Object> edge = Map.of(
+                    "from", rel.fromEventId(),
+                    "to", rel.toEventId(),
+                    "type", rel.type().name(),
+                    "topicKey", rel.topicKey(),
+                    "confidence", rel.confidence()
+            );
+            pointers.add(edge);
+            nextMap.computeIfAbsent(rel.fromEventId(), k -> new ArrayList<>()).add(edge);
+            prevMap.computeIfAbsent(rel.toEventId(), k -> new ArrayList<>()).add(edge);
+        }
+
+        // Compute latest correction/update per topic for superseded marking
+        Map<String, MemoryEvent> latestRevisionByTopic = new HashMap<>();
+        for (MemoryEvent e : ordered) {
+            if (e.topicKey() == null || e.topicKey().isBlank()) {
+                continue;
+            }
+            if (e.eventType() == EventType.CORRECTION || e.eventType() == EventType.UPDATE) {
+                MemoryEvent cur = latestRevisionByTopic.get(e.topicKey());
+                if (cur == null || e.learnedAt().isAfter(cur.learnedAt())) {
+                    latestRevisionByTopic.put(e.topicKey(), e);
+                }
+            }
+        }
+
+        // Enriched timeline nodes
+        List<Map<String, Object>> timelineNodes = new ArrayList<>();
+        Map<String, Map<String, Object>> nodeById = new LinkedHashMap<>();
+        for (MemoryEvent e : ordered) {
+            Map<String, Object> dto = toEventDto(e);
+            dto.put("schemaLabel", e.schemaLabel().isBlank() ? "通用记忆" : e.schemaLabel());
+            dto.put("themeLabel", e.themeLabel().isBlank()
+                    ? (e.tags().isEmpty() ? "默认分类" : e.tags().getFirst())
+                    : e.themeLabel());
+            dto.put("prevPointers", prevMap.getOrDefault(e.id(), List.of()));
+            dto.put("nextPointers", nextMap.getOrDefault(e.id(), List.of()));
+
+            MemoryEvent latestRev = latestRevisionByTopic.get(e.topicKey());
+            boolean superseded = latestRev != null
+                    && !latestRev.id().equals(e.id())
+                    && latestRev.learnedAt().isAfter(e.learnedAt());
+            dto.put("superseded", superseded);
+            dto.put("supersededByEventId", superseded ? latestRev.id() : "");
+            timelineNodes.add(dto);
+            nodeById.put(e.id(), dto);
+        }
+
+        // Build hierarchical summary tree: Schema -> Theme -> Topic -> Leaves
+        Map<String, Map<String, Map<String, List<Map<String, Object>>>>> grouped = new LinkedHashMap<>();
+        for (Map<String, Object> node : timelineNodes) {
+            String schema = String.valueOf(node.get("schemaLabel"));
+            String theme = String.valueOf(node.get("themeLabel"));
+            String topic = String.valueOf(node.get("topicKey"));
+            if (topic.isBlank()) {
+                topic = "未归类事件";
+            }
+            grouped.computeIfAbsent(schema, k -> new LinkedHashMap<>())
+                    .computeIfAbsent(theme, k -> new LinkedHashMap<>())
+                    .computeIfAbsent(topic, k -> new ArrayList<>())
+                    .add(node);
+        }
+
+        List<Map<String, Object>> tree = new ArrayList<>();
+        for (var schemaEntry : grouped.entrySet()) {
+            List<Map<String, Object>> themeChildren = new ArrayList<>();
+            int schemaCount = 0;
+            for (var themeEntry : schemaEntry.getValue().entrySet()) {
+                List<Map<String, Object>> topicChildren = new ArrayList<>();
+                int themeCount = 0;
+                for (var topicEntry : themeEntry.getValue().entrySet()) {
+                    List<Map<String, Object>> leaves = topicEntry.getValue();
+                    themeCount += leaves.size();
+                    MemoryEvent rev = latestRevisionByTopic.get(topicEntry.getKey());
+                    String summary = rev != null
+                            ? "最新更正：" + rev.content()
+                            : String.valueOf(leaves.getLast().get("content"));
+                    Map<String, Object> topicNode = new LinkedHashMap<>();
+                    topicNode.put("level", "TOPIC");
+                    topicNode.put("label", topicEntry.getKey());
+                    topicNode.put("summary", summary);
+                    topicNode.put("hasCorrection", rev != null);
+                    topicNode.put("count", leaves.size());
+                    topicNode.put("leaves", leaves);
+                    topicChildren.add(topicNode);
+                }
+                schemaCount += themeCount;
+                Map<String, Object> themeNode = new LinkedHashMap<>();
+                themeNode.put("level", "THEME");
+                themeNode.put("label", themeEntry.getKey());
+                themeNode.put("summary", topicChildren.size() + " 个主题分支 · 共 " + themeCount + " 条记忆叶子");
+                themeNode.put("count", themeCount);
+                themeNode.put("children", topicChildren);
+                themeChildren.add(themeNode);
+            }
+            Map<String, Object> schemaNode = new LinkedHashMap<>();
+            schemaNode.put("level", "SCHEMA");
+            schemaNode.put("label", schemaEntry.getKey());
+            schemaNode.put("summary", themeChildren.size() + " 个领域分类 · 共 " + schemaCount + " 条记忆");
+            schemaNode.put("count", schemaCount);
+            schemaNode.put("children", themeChildren);
+            tree.add(schemaNode);
+        }
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("topicFilter", topicFilter == null ? "" : topicFilter.trim());
+        response.put("nodeCount", timelineNodes.size());
+        response.put("pointerCount", pointers.size());
+        response.put("timeline", timelineNodes);
+        response.put("pointers", pointers);
+        response.put("tree", tree);
+        sendJson(exchange, 200, response);
     }
 
     private static Map<String, Object> toEventDto(MemoryEvent e) {
