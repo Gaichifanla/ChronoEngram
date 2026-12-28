@@ -84,4 +84,21 @@ class PostgresInfrastructureTest {
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_graph_links")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("USING hnsw")));
     }
+
+    @Test
+    void associativeV2SchemaAndDefaultsLoadCleanly() throws IOException {
+        String v2Sql = PostgresDataSourceFactory.loadSchemaSql("/db/V2__associative_schema.sql");
+        List<String> statements = PostgresDataSourceFactory.splitSqlStatements(v2Sql);
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS assoc_units")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS assoc_synapses")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS assoc_engram_postings")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("idx_assoc_synapses_spread")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("idx_assoc_postings_lookup")));
+
+        assertTrue(PostgresConfig.isAssociativeEnabled(Map.of(), Map.of(), true));
+        assertTrue(PostgresConfig.isAssociativeEnabled(Map.of(), Map.of(), false));
+        assertFalse(PostgresConfig.isAssociativeEnabled(Map.of(), Map.of("CHRONO_ASSOCIATIVE_ENABLED", "false"), true));
+        assertFalse(PostgresConfig.isVectorEnabled(Map.of(), Map.of()));
+        assertTrue(PostgresConfig.isVectorEnabled(Map.of(), Map.of("CHRONO_VECTOR_ENABLED", "true")));
+    }
 }

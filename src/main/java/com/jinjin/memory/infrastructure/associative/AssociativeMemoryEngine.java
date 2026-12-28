@@ -1,13 +1,14 @@
 package com.jinjin.memory.infrastructure.associative;
 
-import com.jinjin.memory.domain.AssociativeRecallResult;
 import com.jinjin.memory.domain.AssociativeMemoryStats;
-import com.jinjin.memory.domain.MemoryEngram;
+import com.jinjin.memory.domain.AssociativeRecallResult;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.MemoryUnit;
 import com.jinjin.memory.domain.MemoryUnitType;
 import com.jinjin.memory.domain.Synapse;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository;
+import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.EngramPosting;
+import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.ScoredEventId;
 import com.jinjin.memory.infrastructure.util.SnowflakeIdGenerator;
 import com.jinjin.memory.infrastructure.util.TextNormalizer;
 
@@ -24,9 +25,47 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+/**
+ * Database-native sparse associative memory engine.
+ * Combines lossless persistent inverted postings (Unit -> Event) with directed PMI/conditional-probability
+ * synapse spreading, hub suppression, and fast/deep recall modes.
+ */
 public class AssociativeMemoryEngine {
-    private static final int PROPAGATION_ROUNDS = 2;
-    private static final int ACTIVE_UNIT_LIMIT = 64;
+    public enum RecallMode {
+        FAST(2, 0.08, 10, 36, 0.72, 0.72),
+        DEEP(3, 0.03, 20, 64, 0.76, 0.75);
+
+        final int hops;
+        final double minSynapseWeight;
+        final int limitPerUnit;
+        final int activeUnitLimit;
+        final double selfDecay;
+        final double spreadFactor;
+
+        RecallMode(int hops, double minSynapseWeight, int limitPerUnit, int activeUnitLimit, double selfDecay, double spreadFactor) {
+            this.hops = hops;
+            this.minSynapseWeight = minSynapseWeight;
+            this.limitPerUnit = limitPerUnit;
+            this.activeUnitLimit = activeUnitLimit;
+            this.selfDecay = selfDecay;
+            this.spreadFactor = spreadFactor;
+        }
+    }
+
+    public record AssociativeCandidate(
+            String eventId,
+            double score,
+            List<String> seedLabels,
+            List<String> activatedLabels,
+            List<String> path,
+            String reason
+    ) {
+    }
+
+    private static final long HUB_MIN_DOC_FREQ = 20L;
+    private static final double HUB_MAX_CORPUS_RATIO = 0.12;
+    private static final double MIN_PROPAGATION_CONTRIBUTION = 0.015;
+    private static final double MIN_RECALL_SCORE = 0.03;
 
     private final AssociativeMemoryRepository repository;
     private final SparseUnitEncoder encoder;
@@ -37,365 +76,545 @@ public class AssociativeMemoryEngine {
         this.encoder = encoder;
     }
 
+    /**
+     * Pure incremental write: encodes a single event into sparse units, directed CO_OCCUR synapses,
+     * and inverted postings without scanning existing memories or rewriting full tables.
+     */
     public void learn(MemoryEvent record) throws IOException {
-        learn(List.of(record));
-    }
+        if (record == null || record.deleted()) {
+            return;
+        }
+        List<EncodedUnit> encoded = encoder.encodeRecord(record);
+        if (encoded.isEmpty()) {
+            return;
+        }
 
-    public void learn(List<MemoryEvent> records) throws IOException {
-        TrainingState state = loadTrainingState();
-        List<MemoryEngram> newEngrams = train(records, state);
-        repository.savePlasticState(List.copyOf(state.unitsById.values()), List.copyOf(state.synapsesByKey.values()));
-        repository.appendEngrams(newEngrams);
-    }
+        long totalDocs = repository.countEngrams() + 1;
+        Instant now = Instant.now();
 
-    public int rebuild(List<MemoryEvent> records, ProgressListener listener) throws IOException {
-        TrainingState state = new TrainingState(new LinkedHashMap<>(), new LinkedHashMap<>(), new LinkedHashMap<>());
-        List<MemoryEngram> engrams = new ArrayList<>(records.size());
-        int batchSize = 2000;
-        for (int offset = 0; offset < records.size(); offset += batchSize) {
-            int end = Math.min(offset + batchSize, records.size());
-            engrams.addAll(train(records.subList(offset, end), state));
-            if (listener != null) {
-                listener.onProgress(end, records.size());
+        Map<String, EncodedUnit> byNormLabel = new LinkedHashMap<>();
+        for (EncodedUnit item : encoded) {
+            byNormLabel.put(TextNormalizer.normalize(item.label()), item);
+        }
+
+        Map<String, MemoryUnit> existingByNorm = new HashMap<>();
+        for (MemoryUnit existing : repository.findUnitsByNormalizedLabels(byNormLabel.keySet())) {
+            existingByNorm.put(TextNormalizer.normalize(existing.label()), existing);
+        }
+
+        List<MemoryUnit> updatedUnits = new ArrayList<>(byNormLabel.size());
+        Map<String, MemoryUnit> unitById = new LinkedHashMap<>();
+        List<String> nonHubIds = new ArrayList<>();
+        double normSq = 0.0;
+        Map<String, Double> strengthByUnitId = new LinkedHashMap<>();
+
+        for (Map.Entry<String, EncodedUnit> entry : byNormLabel.entrySet()) {
+            String normLabel = entry.getKey();
+            EncodedUnit value = entry.getValue();
+            MemoryUnit existing = existingByNorm.get(normLabel);
+            MemoryUnit unit;
+            if (existing == null) {
+                unit = new MemoryUnit(
+                        idGenerator.nextIdString(),
+                        value.type(),
+                        value.label(),
+                        1L,
+                        0L,
+                        0.45,
+                        now,
+                        now
+                );
+            } else {
+                long occurrences = existing.occurrenceCount() + 1;
+                unit = new MemoryUnit(
+                        existing.id(),
+                        preferredType(existing.type(), value.type()),
+                        existing.label(),
+                        occurrences,
+                        existing.activationCount(),
+                        Math.min(0.99, 0.45 + Math.log1p(occurrences) / 12.0),
+                        existing.createdAt(),
+                        existing.lastActivatedAt()
+                );
+            }
+            updatedUnits.add(unit);
+            unitById.put(unit.id(), unit);
+            strengthByUnitId.put(unit.id(), value.strength());
+            normSq += value.strength() * value.strength();
+
+            if (!isHub(unit, totalDocs)) {
+                nonHubIds.add(unit.id());
             }
         }
-        repository.replaceAll(List.copyOf(state.unitsById.values()), List.copyOf(state.synapsesByKey.values()), engrams);
-        return engrams.size();
+
+        double engramNorm = Math.sqrt(Math.max(normSq, 1e-4));
+        List<EngramPosting> postings = new ArrayList<>(strengthByUnitId.size());
+        for (Map.Entry<String, Double> entry : strengthByUnitId.entrySet()) {
+            postings.add(new EngramPosting(entry.getKey(), record.id(), entry.getValue(), engramNorm));
+        }
+
+        List<Synapse> updatedSynapses = buildIncrementalDirectedSynapses(nonHubIds, unitById, totalDocs, now);
+        repository.upsertIncremental(updatedUnits, updatedSynapses, postings);
     }
 
-    public List<AssociativeRecallResult> recall(String query, List<MemoryEvent> records, int limit) throws IOException {
-        List<MemoryUnit> units = repository.loadUnits();
-        if (units.isEmpty()) {
+    /**
+     * Batch incremental learn (used by seeding utilities).
+     */
+    public void learn(List<MemoryEvent> records) throws IOException {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        if (records.size() == 1) {
+            learn(records.getFirst());
+            return;
+        }
+        for (MemoryEvent record : records) {
+            learn(record);
+        }
+    }
+
+    /**
+     * Removes postings for a soft-deleted event so deleted facts stop appearing in associative recall.
+     */
+    public void forgetEvent(String eventId) throws IOException {
+        repository.deletePostingsForEvent(eventId);
+    }
+
+    /**
+     * Full in-memory build and atomic snapshot write (used by CLI relearn / offline consolidation).
+     */
+    public int rebuild(List<MemoryEvent> records, ProgressListener listener) throws IOException {
+        if (records == null || records.isEmpty()) {
+            repository.replaceAll(List.of(), List.of(), List.of());
+            return 0;
+        }
+        List<MemoryEvent> active = records.stream().filter(r -> r != null && !r.deleted()).toList();
+        long totalDocs = Math.max(1L, active.size());
+        Instant now = Instant.now();
+
+        Map<String, MemoryUnit> unitsByNorm = new LinkedHashMap<>();
+        Map<String, MemoryUnit> unitsById = new LinkedHashMap<>();
+        List<List<String>> eventUnitLists = new ArrayList<>(active.size());
+        List<EngramPosting> postings = new ArrayList<>(active.size() * 6);
+
+        int done = 0;
+        for (MemoryEvent record : active) {
+            List<EncodedUnit> encoded = encoder.encodeRecord(record);
+            if (!encoded.isEmpty()) {
+                double normSq = 0.0;
+                List<String> unitIds = new ArrayList<>(encoded.size());
+                List<Double> strengths = new ArrayList<>(encoded.size());
+                for (EncodedUnit value : encoded) {
+                    String norm = TextNormalizer.normalize(value.label());
+                    MemoryUnit unit = unitsByNorm.get(norm);
+                    if (unit == null) {
+                        unit = new MemoryUnit(
+                                idGenerator.nextIdString(),
+                                value.type(),
+                                value.label(),
+                                1L,
+                                0L,
+                                0.45,
+                                now,
+                                now
+                        );
+                    } else {
+                        long occ = unit.occurrenceCount() + 1;
+                        unit = new MemoryUnit(
+                                unit.id(),
+                                preferredType(unit.type(), value.type()),
+                                unit.label(),
+                                occ,
+                                unit.activationCount(),
+                                Math.min(0.99, 0.45 + Math.log1p(occ) / 12.0),
+                                unit.createdAt(),
+                                unit.lastActivatedAt()
+                        );
+                    }
+                    unitsByNorm.put(norm, unit);
+                    unitsById.put(unit.id(), unit);
+                    unitIds.add(unit.id());
+                    strengths.add(value.strength());
+                    normSq += value.strength() * value.strength();
+                }
+                double norm = Math.sqrt(Math.max(normSq, 1e-4));
+                for (int i = 0; i < unitIds.size(); i++) {
+                    postings.add(new EngramPosting(unitIds.get(i), record.id(), strengths.get(i), norm));
+                }
+                eventUnitLists.add(unitIds);
+            }
+            done++;
+            if (listener != null && (done == active.size() || done % 5_000 == 0)) {
+                listener.onProgress(done, active.size());
+            }
+        }
+
+        // Second pass: count co-occurrences only between non-hub units and compute directed PMI weights
+        Map<String, Long> coCounts = new HashMap<>();
+        for (List<String> unitIds : eventUnitLists) {
+            List<String> filtered = unitIds.stream()
+                    .distinct()
+                    .filter(id -> !isHub(unitsById.get(id), totalDocs))
+                    .toList();
+            for (int i = 0; i < filtered.size(); i++) {
+                String fromId = filtered.get(i);
+                for (int j = 0; j < filtered.size(); j++) {
+                    if (i == j) {
+                        continue;
+                    }
+                    String toId = filtered.get(j);
+                    coCounts.merge(fromId + "->" + toId, 1L, Long::sum);
+                }
+            }
+        }
+
+        List<Synapse> synapses = new ArrayList<>(coCounts.size());
+        for (Map.Entry<String, Long> entry : coCounts.entrySet()) {
+            String[] parts = entry.getKey().split("->", 2);
+            MemoryUnit from = unitsById.get(parts[0]);
+            MemoryUnit to = unitsById.get(parts[1]);
+            if (from == null || to == null) {
+                continue;
+            }
+            long coCount = entry.getValue();
+            double weight = directedWeight(coCount, from.occurrenceCount(), to.occurrenceCount(), totalDocs);
+            synapses.add(new Synapse(from.id(), to.id(), Synapse.RELATION_CO_OCCUR, weight, coCount, now));
+        }
+
+        repository.replaceAll(List.copyOf(unitsById.values()), synapses, postings);
+        return eventUnitLists.size();
+    }
+
+    /**
+     * Primary indexed associative retrieval returning scored event IDs and explainable spreading paths.
+     */
+    public List<AssociativeCandidate> recallCandidates(String query, int limit, RecallMode mode) throws IOException {
+        return recallCandidates(query, limit, mode, Set.of());
+    }
+
+    public List<AssociativeCandidate> recallCandidates(
+            String query,
+            int limit,
+            RecallMode mode,
+            Set<String> relationKinds
+    ) throws IOException {
+        if (query == null || query.isBlank() || limit <= 0) {
+            return List.of();
+        }
+        long totalDocs = repository.countEngrams();
+        if (totalDocs == 0) {
+            return List.of();
+        }
+        RecallMode effectiveMode = mode == null ? RecallMode.FAST : mode;
+
+        List<String> queryTerms = encoder.extractQueryTerms(query);
+        String normalizedCue = TextNormalizer.normalize(query);
+        List<MemoryUnit> candidateUnits = repository.searchUnitsByCue(normalizedCue, queryTerms, 36);
+        if (candidateUnits.isEmpty()) {
             return List.of();
         }
 
-        Map<String, MemoryUnit> unitsById = units.stream().collect(Collectors.toMap(MemoryUnit::id, Function.identity()));
-        Map<String, MemoryUnit> unitsByLabel = units.stream().collect(Collectors.toMap(
-                unit -> TextNormalizer.normalize(unit.label()),
-                Function.identity(),
-                (left, right) -> left
-        ));
-        List<EncodedUnit> encodedCues = encoder.encodeQuery(query, units);
-        Map<String, Double> activations = new HashMap<>();
-        List<String> cueLabels = new ArrayList<>();
-        for (EncodedUnit cue : encodedCues) {
-            MemoryUnit unit = unitsByLabel.get(TextNormalizer.normalize(cue.label()));
+        Map<String, MemoryUnit> unitsByNorm = new HashMap<>();
+        Map<String, MemoryUnit> knownUnitsById = new HashMap<>();
+        for (MemoryUnit unit : candidateUnits) {
+            unitsByNorm.put(TextNormalizer.normalize(unit.label()), unit);
+            knownUnitsById.put(unit.id(), unit);
+        }
+
+        List<EncodedUnit> scoredSeeds = encoder.scoreSeedUnits(query, candidateUnits);
+        Map<String, Double> activations = new LinkedHashMap<>();
+        List<String> seedLabels = new ArrayList<>();
+        for (EncodedUnit seed : scoredSeeds) {
+            MemoryUnit unit = unitsByNorm.get(TextNormalizer.normalize(seed.label()));
             if (unit == null) {
                 continue;
             }
-            activations.merge(unit.id(), cue.strength() * rarity(unit), Math::max);
-            cueLabels.add(unit.label());
+            double initAct = seed.strength() * idfRarity(unit.occurrenceCount(), totalDocs);
+            if (initAct >= 0.02) {
+                activations.merge(unit.id(), initAct, Math::max);
+                seedLabels.add(unit.label());
+            }
         }
         if (activations.isEmpty()) {
             return List.of();
         }
 
-        List<Synapse> synapses = repository.loadSynapses();
-        Map<String, List<Neighbor>> adjacency = adjacency(synapses);
-        for (int round = 0; round < PROPAGATION_ROUNDS; round++) {
-            activations = propagate(activations, adjacency, unitsById);
+        // Controlled multi-hop directed spreading via indexed top-M adjacency lookup
+        for (int round = 0; round < effectiveMode.hops; round++) {
+            activations = spreadOneHop(activations, knownUnitsById, totalDocs, effectiveMode, relationKinds);
+            if (activations.isEmpty()) {
+                break;
+            }
         }
-        Map<String, Double> finalActivations = activations;
+        if (activations.isEmpty()) {
+            return List.of();
+        }
 
-        Map<String, MemoryEvent> recordsById = records.stream().collect(Collectors.toMap(
-                MemoryEvent::id,
-                Function.identity(),
-                (left, right) -> left
-        ));
-        List<MemoryEngram> engrams = repository.loadEngrams();
-        List<ScoredEngram> scored = new ArrayList<>();
-        for (MemoryEngram engram : engrams) {
-            MemoryEvent record = recordsById.get(engram.traceId());
-            if (record == null || record.deleted()) {
+        // Inverted posting aggregation (never scans all engrams!)
+        List<ScoredEventId> scoredEvents = repository.scoreEngramsByUnits(activations, Math.max(limit * 2, 16));
+        if (scoredEvents.isEmpty()) {
+            return List.of();
+        }
+
+        // Load labels for any matched unit IDs not yet in cache
+        Set<String> missingIds = new LinkedHashSet<>();
+        for (ScoredEventId hit : scoredEvents) {
+            for (String uid : hit.matchedUnitIds()) {
+                if (!knownUnitsById.containsKey(uid)) {
+                    missingIds.add(uid);
+                }
+            }
+        }
+        if (!missingIds.isEmpty()) {
+            knownUnitsById.putAll(repository.findUnitsByIds(missingIds));
+        }
+
+        List<String> distinctSeeds = seedLabels.stream().distinct().limit(4).toList();
+        List<AssociativeCandidate> results = new ArrayList<>();
+        for (ScoredEventId hit : scoredEvents) {
+            if (hit.score() < MIN_RECALL_SCORE) {
                 continue;
             }
-            double score = score(engram, finalActivations);
-            if (score > 0.02) {
-                scored.add(new ScoredEngram(engram, record, score));
-            }
-        }
-
-        List<ScoredEngram> winners = scored.stream()
-                .sorted(Comparator.comparingDouble(ScoredEngram::score).reversed()
-                        .thenComparing(item -> item.record().learnedAt(), Comparator.reverseOrder()))
-                .limit(limit)
-                .toList();
-
-        List<AssociativeRecallResult> results = new ArrayList<>();
-        for (ScoredEngram winner : winners) {
-            List<MemoryUnit> activeInEngram = activeUnits(winner.engram(), finalActivations, unitsById);
-            List<String> activatedLabels = activeInEngram.stream()
-                    .sorted(Comparator.comparingDouble((MemoryUnit unit) -> finalActivations.getOrDefault(unit.id(), 0.0)).reversed())
+            List<MemoryUnit> matchedUnits = hit.matchedUnitIds().stream()
+                    .map(knownUnitsById::get)
+                    .filter(u -> u != null)
+                    .toList();
+            List<String> activatedLabels = matchedUnits.stream()
                     .map(MemoryUnit::label)
                     .distinct()
                     .limit(8)
                     .toList();
-            List<String> path = activeInEngram.stream()
-                    .sorted(Comparator.comparingInt(unit -> pathOrder(unit.type())))
+            List<String> path = matchedUnits.stream()
+                    .sorted(Comparator.comparingInt(u -> pathOrder(u.type())))
                     .map(MemoryUnit::label)
                     .distinct()
                     .limit(6)
                     .toList();
-            String reason = "线索激活“" + String.join("、", cueLabels.stream().distinct().limit(4).toList())
-                    + "”，扩散后命中“" + String.join("、", activatedLabels) + "”";
-            results.add(new AssociativeRecallResult(
-                    winner.record(),
-                    winner.score(),
-                    cueLabels.stream().distinct().toList(),
-                    activatedLabels,
-                    path,
-                    reason
-            ));
+            String reason = "稀疏联想(" + (effectiveMode == RecallMode.DEEP ? "深度" : "快速") + ")：线索「"
+                    + String.join("、", distinctSeeds)
+                    + "」→ 激活「" + String.join("、", activatedLabels) + "」";
+            results.add(new AssociativeCandidate(hit.eventId(), hit.score(), distinctSeeds, activatedLabels, path, reason));
+            if (results.size() >= limit) {
+                break;
+            }
         }
 
-        if (!winners.isEmpty()) {
-            reinforce(winners.getFirst().engram(), finalActivations, unitsById, synapses);
+        // Lightweight plasticity bump on top activated units (no full rewrite, no dirty RECALL event)
+        if (!results.isEmpty()) {
+            Set<String> topUnitIds = scoredEvents.getFirst().matchedUnitIds().stream()
+                    .limit(8)
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            repository.touchActivatedUnits(topUnitIds, Instant.now());
+        }
+        return results;
+    }
+
+    /**
+     * CLI-compatible associative recall resolving candidates against active MemoryEvent records.
+     */
+    public List<AssociativeRecallResult> recall(String query, List<MemoryEvent> records, int limit) throws IOException {
+        List<AssociativeCandidate> candidates = recallCandidates(query, limit, RecallMode.FAST);
+        if (candidates.isEmpty()) {
+            // Auto-escalate to DEEP mode if FAST mode yields nothing
+            candidates = recallCandidates(query, limit, RecallMode.DEEP);
+        }
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
+        Map<String, MemoryEvent> recordsById = records.stream()
+                .filter(r -> !r.deleted())
+                .collect(Collectors.toMap(MemoryEvent::id, Function.identity(), (left, right) -> left));
+
+        List<AssociativeRecallResult> results = new ArrayList<>();
+        for (AssociativeCandidate candidate : candidates) {
+            MemoryEvent event = recordsById.get(candidate.eventId());
+            if (event == null) {
+                continue;
+            }
+            results.add(new AssociativeRecallResult(
+                    event,
+                    candidate.score(),
+                    candidate.seedLabels(),
+                    candidate.activatedLabels(),
+                    candidate.path(),
+                    candidate.reason()
+            ));
+            if (results.size() >= limit) {
+                break;
+            }
         }
         return results;
     }
 
     public boolean hasIndex() throws IOException {
-        return !repository.loadUnits().isEmpty();
+        return repository.countEngrams() > 0;
     }
 
     public AssociativeMemoryStats stats() throws IOException {
-        return new AssociativeMemoryStats(
-                repository.loadUnits().size(),
-                repository.loadSynapses().size(),
-                repository.loadEngrams().size()
-        );
+        return repository.stats();
     }
 
-    private List<MemoryEngram> train(List<MemoryEvent> records, TrainingState state) {
-        List<MemoryEngram> engrams = new ArrayList<>();
-        for (MemoryEvent record : records) {
-            if (record.deleted()) {
-                continue;
-            }
-            List<EncodedUnit> encoded = encoder.encodeRecord(record);
-            if (encoded.isEmpty()) {
-                continue;
-            }
-
-            List<String> unitIds = new ArrayList<>();
-            List<Double> strengths = new ArrayList<>();
-            for (EncodedUnit value : encoded) {
-                String labelKey = TextNormalizer.normalize(value.label());
-                MemoryUnit unit = state.unitsByLabel.get(labelKey);
-                if (unit == null) {
-                    Instant now = Instant.now();
-                    unit = new MemoryUnit(
-                            idGenerator.nextIdString(),
-                            value.type(),
-                            value.label(),
-                            1,
-                            0,
-                            0.45,
-                            now,
-                            now
-                    );
-                } else {
-                    long occurrences = unit.occurrenceCount() + 1;
-                    unit = new MemoryUnit(
-                            unit.id(),
-                            unit.type(),
-                            unit.label(),
-                            occurrences,
-                            unit.activationCount(),
-                            Math.min(0.99, 0.45 + Math.log1p(occurrences) / 12.0),
-                            unit.createdAt(),
-                            unit.lastActivatedAt()
-                    );
-                }
-                state.unitsByLabel.put(labelKey, unit);
-                state.unitsById.put(unit.id(), unit);
-                unitIds.add(unit.id());
-                strengths.add(value.strength());
-            }
-
-            strengthenCoActivations(unitIds, state.synapsesByKey);
-            engrams.add(new MemoryEngram(
-                    record.id(),
-                    record.id(),
-                    List.copyOf(unitIds),
-                    List.copyOf(strengths),
-                    record.learnedAt()
-            ));
-        }
-        return engrams;
-    }
-
-    private void strengthenCoActivations(List<String> unitIds, Map<String, Synapse> synapses) {
-        List<String> unique = unitIds.stream().distinct().sorted().toList();
-        Instant now = Instant.now();
-        for (int i = 0; i < unique.size(); i++) {
-            for (int j = i + 1; j < unique.size(); j++) {
-                String from = unique.get(i);
-                String to = unique.get(j);
-                String key = synapseKey(from, to);
-                Synapse current = synapses.get(key);
-                long count = current == null ? 1 : current.coActivationCount() + 1;
-                double weight = Math.min(0.97, 0.10 + 0.84 * (1.0 - Math.exp(-count / 5.0)));
-                synapses.put(key, new Synapse(from, to, weight, count, now));
-            }
-        }
-    }
-
-    private Map<String, Double> propagate(
+    private Map<String, Double> spreadOneHop(
             Map<String, Double> current,
-            Map<String, List<Neighbor>> adjacency,
-            Map<String, MemoryUnit> unitsById
-    ) {
+            Map<String, MemoryUnit> knownUnitsById,
+            long totalDocs,
+            RecallMode mode,
+            Set<String> relationKinds
+    ) throws IOException {
         Map<String, Double> next = new HashMap<>();
-        current.forEach((unitId, activation) -> next.merge(unitId, activation * 0.64, Double::sum));
-        for (Map.Entry<String, Double> active : current.entrySet()) {
-            for (Neighbor neighbor : adjacency.getOrDefault(active.getKey(), List.of())) {
-                MemoryUnit target = unitsById.get(neighbor.unitId());
-                if (target == null) {
+        current.forEach((uid, act) -> next.merge(uid, act * mode.selfDecay, Double::sum));
+
+        List<String> frontier = current.keySet().stream()
+                .filter(uid -> {
+                    MemoryUnit unit = knownUnitsById.get(uid);
+                    return unit == null || !isHub(unit, totalDocs);
+                })
+                .toList();
+        if (frontier.isEmpty()) {
+            return topKCap(next, mode.activeUnitLimit);
+        }
+
+        List<Synapse> outgoing = repository.findOutgoingSynapses(
+                frontier,
+                relationKinds,
+                mode.minSynapseWeight,
+                mode.limitPerUnit
+        );
+        if (outgoing.isEmpty()) {
+            return topKCap(next, mode.activeUnitLimit);
+        }
+
+        Set<String> missingTargetIds = new LinkedHashSet<>();
+        for (Synapse synapse : outgoing) {
+            if (!knownUnitsById.containsKey(synapse.toUnitId())) {
+                missingTargetIds.add(synapse.toUnitId());
+            }
+        }
+        if (!missingTargetIds.isEmpty()) {
+            knownUnitsById.putAll(repository.findUnitsByIds(missingTargetIds));
+        }
+
+        for (Synapse synapse : outgoing) {
+            MemoryUnit target = knownUnitsById.get(synapse.toUnitId());
+            if (target == null || isHub(target, totalDocs)) {
+                continue;
+            }
+            double sourceAct = current.getOrDefault(synapse.fromUnitId(), 0.0);
+            double contribution = sourceAct
+                    * synapse.weight()
+                    * mode.spreadFactor
+                    * idfRarity(target.occurrenceCount(), totalDocs);
+            if (contribution >= MIN_PROPAGATION_CONTRIBUTION) {
+                next.merge(target.id(), contribution, Double::sum);
+            }
+        }
+        return topKCap(next, mode.activeUnitLimit);
+    }
+
+    private List<Synapse> buildIncrementalDirectedSynapses(
+            List<String> nonHubIds,
+            Map<String, MemoryUnit> unitById,
+            long totalDocs,
+            Instant now
+    ) throws IOException {
+        if (nonHubIds.size() < 2) {
+            return List.of();
+        }
+        Map<String, Synapse> existingMap = new HashMap<>();
+        for (Synapse s : repository.findSynapsesBetween(nonHubIds, Synapse.RELATION_CO_OCCUR)) {
+            existingMap.put(s.fromUnitId() + "->" + s.toUnitId(), s);
+        }
+
+        List<Synapse> updated = new ArrayList<>(nonHubIds.size() * (nonHubIds.size() - 1));
+        for (int i = 0; i < nonHubIds.size(); i++) {
+            String fromId = nonHubIds.get(i);
+            MemoryUnit fromUnit = unitById.get(fromId);
+            for (int j = 0; j < nonHubIds.size(); j++) {
+                if (i == j) {
                     continue;
                 }
-                double contribution = active.getValue() * neighbor.weight() * 0.58 * rarity(target);
-                if (contribution >= 0.015) {
-                    next.merge(target.id(), contribution, Double::sum);
-                }
+                String toId = nonHubIds.get(j);
+                MemoryUnit toUnit = unitById.get(toId);
+                Synapse prev = existingMap.get(fromId + "->" + toId);
+                long coCount = prev == null ? 1L : prev.coActivationCount() + 1L;
+                double weight = directedWeight(coCount, fromUnit.occurrenceCount(), toUnit.occurrenceCount(), totalDocs);
+                updated.add(new Synapse(fromId, toId, Synapse.RELATION_CO_OCCUR, weight, coCount, now));
             }
         }
-        return next.entrySet().stream()
+        return updated;
+    }
+
+    /**
+     * Directed conditional-probability * IDF weight:
+     * w(A -> B) = (coCount / (docFreq(A) + 1.5)) * (0.4 + 0.6 * normalizedIdf(B))
+     * High when B specifically follows A; automatically tiny when A is a generic high-frequency term.
+     */
+    static double directedWeight(long coCount, long fromDocFreq, long toDocFreq, long totalDocs) {
+        double condProb = (double) coCount / (Math.max(1L, fromDocFreq) + 1.5);
+        double idfB = idfRarity(toDocFreq, totalDocs);
+        double raw = condProb * (0.40 + 0.60 * idfB);
+        return Math.max(0.02, Math.min(0.99, raw));
+    }
+
+    /**
+     * Smooth IDF-like specificity in (0, 1], suppressing high-frequency terms without deleting them.
+     */
+    static double idfRarity(long docFreq, long totalDocs) {
+        long n = Math.max(2L, totalDocs);
+        long df = Math.max(1L, Math.min(docFreq, n));
+        double idf = Math.log1p((double) (n + 1) / (df + 1)) / Math.log1p((double) (n + 2) / 2.0);
+        return Math.max(0.15, Math.min(1.0, idf));
+    }
+
+    static boolean isHub(MemoryUnit unit, long totalDocs) {
+        if (unit == null) {
+            return true;
+        }
+        if (unit.type() == MemoryUnitType.SCHEMA) {
+            return true;
+        }
+        return totalDocs >= 30
+                && unit.occurrenceCount() >= HUB_MIN_DOC_FREQ
+                && ((double) unit.occurrenceCount() / totalDocs) > HUB_MAX_CORPUS_RATIO;
+    }
+
+    private static Map<String, Double> topKCap(Map<String, Double> scores, int limit) {
+        return scores.entrySet().stream()
                 .sorted(Map.Entry.<String, Double>comparingByValue(Comparator.reverseOrder()))
-                .limit(ACTIVE_UNIT_LIMIT)
+                .limit(limit)
                 .collect(Collectors.toMap(
                         Map.Entry::getKey,
-                        entry -> Math.min(1.5, entry.getValue()),
+                        e -> Math.min(1.5, e.getValue()),
                         (left, right) -> left,
                         LinkedHashMap::new
                 ));
     }
 
-    private double score(MemoryEngram engram, Map<String, Double> activations) {
-        double score = 0.0;
-        double norm = 0.0;
-        for (int i = 0; i < engram.unitIds().size(); i++) {
-            double strength = i < engram.strengths().size() ? engram.strengths().get(i) : 1.0;
-            norm += strength * strength;
-            score += activations.getOrDefault(engram.unitIds().get(i), 0.0) * strength;
-        }
-        return norm == 0.0 ? 0.0 : score / Math.sqrt(norm);
+    private static MemoryUnitType preferredType(MemoryUnitType existing, MemoryUnitType incoming) {
+        return typePriority(incoming) < typePriority(existing) ? incoming : existing;
     }
 
-    private List<MemoryUnit> activeUnits(
-            MemoryEngram engram,
-            Map<String, Double> activations,
-            Map<String, MemoryUnit> unitsById
-    ) {
-        List<MemoryUnit> values = new ArrayList<>();
-        for (String unitId : engram.unitIds()) {
-            if (activations.getOrDefault(unitId, 0.0) >= 0.02 && unitsById.containsKey(unitId)) {
-                values.add(unitsById.get(unitId));
-            }
-        }
-        return values;
-    }
-
-    private void reinforce(
-            MemoryEngram winner,
-            Map<String, Double> activations,
-            Map<String, MemoryUnit> unitsById,
-            List<Synapse> synapses
-    ) throws IOException {
-        Instant now = Instant.now();
-        Set<String> activeIds = new LinkedHashSet<>();
-        for (String unitId : winner.unitIds()) {
-            if (activations.getOrDefault(unitId, 0.0) >= 0.04) {
-                activeIds.add(unitId);
-                MemoryUnit unit = unitsById.get(unitId);
-                if (unit != null) {
-                    unitsById.put(unitId, new MemoryUnit(
-                            unit.id(), unit.type(), unit.label(), unit.occurrenceCount(),
-                            unit.activationCount() + 1,
-                            Math.min(0.999, unit.stability() + 0.002),
-                            unit.createdAt(), now
-                    ));
-                }
-            }
-        }
-
-        List<Synapse> strengthened = synapses.stream().map(synapse -> {
-            if (activeIds.contains(synapse.fromUnitId()) && activeIds.contains(synapse.toUnitId())) {
-                return new Synapse(
-                        synapse.fromUnitId(), synapse.toUnitId(),
-                        Math.min(0.995, synapse.weight() + (1.0 - synapse.weight()) * 0.02),
-                        synapse.coActivationCount() + 1,
-                        now
-                );
-            }
-            return synapse;
-        }).toList();
-        repository.savePlasticState(List.copyOf(unitsById.values()), strengthened);
-    }
-
-    private TrainingState loadTrainingState() throws IOException {
-        Map<String, MemoryUnit> unitsById = repository.loadUnits().stream()
-                .collect(Collectors.toMap(MemoryUnit::id, Function.identity(), (left, right) -> left, LinkedHashMap::new));
-        Map<String, MemoryUnit> unitsByLabel = unitsById.values().stream()
-                .collect(Collectors.toMap(
-                        unit -> TextNormalizer.normalize(unit.label()),
-                        Function.identity(),
-                        (left, right) -> left,
-                        LinkedHashMap::new
-                ));
-        Map<String, Synapse> synapses = repository.loadSynapses().stream()
-                .collect(Collectors.toMap(
-                        synapse -> synapseKey(synapse.fromUnitId(), synapse.toUnitId()),
-                        Function.identity(),
-                        (left, right) -> left,
-                        LinkedHashMap::new
-                ));
-        return new TrainingState(unitsById, unitsByLabel, synapses);
-    }
-
-    private Map<String, List<Neighbor>> adjacency(List<Synapse> synapses) {
-        Map<String, List<Neighbor>> adjacency = new HashMap<>();
-        for (Synapse synapse : synapses) {
-            adjacency.computeIfAbsent(synapse.fromUnitId(), ignored -> new ArrayList<>())
-                    .add(new Neighbor(synapse.toUnitId(), synapse.weight()));
-            adjacency.computeIfAbsent(synapse.toUnitId(), ignored -> new ArrayList<>())
-                    .add(new Neighbor(synapse.fromUnitId(), synapse.weight()));
-        }
-        return adjacency;
-    }
-
-    private double rarity(MemoryUnit unit) {
-        return 1.0 / (1.0 + Math.log1p(unit.occurrenceCount()) / 3.5);
-    }
-
-    private int pathOrder(MemoryUnitType type) {
+    private static int typePriority(MemoryUnitType type) {
         return switch (type) {
-            case SCHEMA -> 0;
-            case THEME -> 1;
-            case CONCEPT -> 2;
-            case ENTITY -> 3;
-            case FEATURE -> 4;
+            case ENTITY -> 0;
+            case CONCEPT -> 1;
+            case FEATURE -> 2;
+            case THEME -> 3;
+            case SCHEMA -> 4;
         };
     }
 
-    private String synapseKey(String left, String right) {
-        return left.compareTo(right) <= 0 ? left + ":" + right : right + ":" + left;
+    private static int pathOrder(MemoryUnitType type) {
+        return switch (type) {
+            case ENTITY -> 0;
+            case CONCEPT -> 1;
+            case FEATURE -> 2;
+            case THEME -> 3;
+            case SCHEMA -> 4;
+        };
     }
 
     public interface ProgressListener {
         void onProgress(int done, int total);
-    }
-
-    private record Neighbor(String unitId, double weight) {
-    }
-
-    private record ScoredEngram(MemoryEngram engram, MemoryEvent record, double score) {
-    }
-
-    private record TrainingState(
-            Map<String, MemoryUnit> unitsById,
-            Map<String, MemoryUnit> unitsByLabel,
-            Map<String, Synapse> synapsesByKey
-    ) {
     }
 }

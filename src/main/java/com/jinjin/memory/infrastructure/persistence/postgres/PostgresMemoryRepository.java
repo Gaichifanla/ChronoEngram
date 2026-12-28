@@ -171,6 +171,30 @@ public class PostgresMemoryRepository implements MemoryRepository {
     }
 
     @Override
+    public Map<String, MemoryEvent> findByIds(java.util.Collection<String> ids) throws IOException {
+        if (ids == null || ids.isEmpty()) {
+            return Map.of();
+        }
+        String sql = "SELECT " + SELECT_COLUMNS
+                + " FROM memory_events WHERE namespace = ? AND user_id = ? AND agent_id = ?"
+                + " AND NOT deleted AND id = ANY(?)";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setString(2, userId);
+            ps.setString(3, agentId);
+            ps.setArray(4, connection.createArrayOf("varchar", ids.toArray(String[]::new)));
+            Map<String, MemoryEvent> map = new java.util.LinkedHashMap<>();
+            for (MemoryEvent event : readEvents(ps)) {
+                map.put(event.id(), event);
+            }
+            return map;
+        } catch (SQLException e) {
+            throw new IOException("按 ID 批量查询 memory_events 失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
     public Optional<MemoryEvent> findByIdPrefix(String idPrefix) throws IOException {
         String sql = "SELECT " + SELECT_COLUMNS
                 + " FROM memory_events WHERE namespace = ? AND user_id = ? AND agent_id = ?"

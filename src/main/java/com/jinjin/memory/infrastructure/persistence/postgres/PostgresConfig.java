@@ -78,7 +78,16 @@ public record PostgresConfig(
         if (!raw.isBlank()) {
             return "true".equalsIgnoreCase(raw);
         }
-        return !postgresMode;
+        return true;
+    }
+
+    public static boolean isVectorEnabled() {
+        return isVectorEnabled(loadFileProperties(), System.getenv());
+    }
+
+    public static boolean isVectorEnabled(Map<String, String> fileProps, Map<String, String> env) {
+        String raw = lookup(env, "CHRONO_VECTOR_ENABLED", fileProps, "chrono.vector.enabled", "false");
+        return "true".equalsIgnoreCase(raw);
     }
 
     static Map<String, String> loadFileProperties() {

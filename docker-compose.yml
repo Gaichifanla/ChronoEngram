@@ -12,6 +12,7 @@ services:
     volumes:
       - chrono_pg_data:/var/lib/postgresql/data
       - ./src/main/resources/db/V1__init_schema.sql:/docker-entrypoint-initdb.d/01_init_schema.sql:ro
+      - ./src/main/resources/db/V2__associative_schema.sql:/docker-entrypoint-initdb.d/02_associative_schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${CHRONO_PG_USER:-chrono} -d ${CHRONO_PG_DB:-chrono_engram}"]
       interval: 5s

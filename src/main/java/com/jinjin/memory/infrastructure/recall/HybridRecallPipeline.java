@@ -17,7 +17,7 @@ import java.util.Set;
 
 /**
  * Storage-agnostic recall orchestrator:
- * fans out across pluggable {@link CandidateRetriever} channels,
+ * fans out across pluggable {@link CandidateRetriever} channels (with Sparse Associative as primary channel),
  * loads topic timelines for correction awareness, and delegates fusion/packing to {@link ContextPackSelector}.
  */
 public final class HybridRecallPipeline {
@@ -44,6 +44,7 @@ public final class HybridRecallPipeline {
         int candidateLimit = Math.max(request.topK() * 6, 30);
         RecallContext context = new RecallContext(request, candidateLimit, understanding);
 
+        List<ContextPackSelector.AssociativeCandidate> associative = new ArrayList<>();
         Map<String, MemoryEvent> lexical = new LinkedHashMap<>();
         List<ContextPackSelector.VectorCandidate> vector = new ArrayList<>();
         Map<String, MemoryEvent> temporal = new LinkedHashMap<>();
@@ -51,6 +52,10 @@ public final class HybridRecallPipeline {
         for (CandidateRetriever retriever : retrievers) {
             List<RetrievedCandidate> hits = retriever.retrieve(context);
             switch (retriever.channel()) {
+                case ASSOCIATIVE -> hits.forEach(hit ->
+                        associative.add(new ContextPackSelector.AssociativeCandidate(
+                                hit.event(), hit.signalScore(), hit.reason(), hit.recallPath()
+                        )));
                 case LEXICAL -> hits.forEach(hit -> lexical.putIfAbsent(hit.event().id(), hit.event()));
                 case VECTOR -> hits.forEach(hit ->
                         vector.add(new ContextPackSelector.VectorCandidate(hit.event(), hit.signalScore())));
@@ -59,6 +64,7 @@ public final class HybridRecallPipeline {
         }
 
         Set<String> topics = new LinkedHashSet<>();
+        associative.forEach(item -> addIfPresent(topics, item.event().topicKey()));
         lexical.values().forEach(event -> addIfPresent(topics, event.topicKey()));
         vector.forEach(item -> addIfPresent(topics, item.event().topicKey()));
         temporal.values().forEach(event -> addIfPresent(topics, event.topicKey()));
@@ -69,6 +75,7 @@ public final class HybridRecallPipeline {
 
         return selector.select(
                 request,
+                associative,
                 new ArrayList<>(lexical.values()),
                 vector,
                 new ArrayList<>(temporal.values()),

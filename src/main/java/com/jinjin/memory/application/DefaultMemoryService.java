@@ -367,7 +367,11 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         if (target.isEmpty()) {
             return false;
         }
-        return repository.softDelete(target.get().id());
+        boolean deleted = repository.softDelete(target.get().id());
+        if (deleted && associativeEnabled) {
+            associativeMemory.forgetEvent(target.get().id());
+        }
+        return deleted;
     }
 
     @Override
@@ -528,42 +532,7 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     @Override
     public List<AssociativeRecallResult> recall(String query, int limit) throws IOException {
         List<MemoryEvent> existing = list();
-        List<AssociativeRecallResult> results = associativeMemory.recall(query, existing, limit);
-        if (!results.isEmpty()) {
-            recordRecallEvent(query, results.getFirst(), existing);
-        }
-        return results;
-    }
-
-    private void recordRecallEvent(
-            String query,
-            AssociativeRecallResult recalled,
-            List<MemoryEvent> existing
-    ) throws IOException {
-        Instant now = Instant.now();
-        MemoryEvent source = recalled.record();
-        MemoryEvent event = new MemoryEvent(
-                idGenerator.nextIdString(),
-                source.topicKey(),
-                EventType.RECALL,
-                "回忆：" + TitleGenerator.title(query),
-                "使用线索「" + query + "」回忆到「" + source.title() + "」",
-                source.tags(),
-                source.entities(),
-                source.schemaLabel(),
-                source.themeLabel(),
-                source.conceptLabel(),
-                List.of(),
-                TemporalRange.point(now, TemporalPrecision.EXACT, "回忆发生时", 1.0),
-                now,
-                "recall",
-                Math.max(0.0, Math.min(1.0, recalled.score())),
-                false
-        );
-        repository.append(event);
-        timelineIndexer.index(event, existing);
-        indexer.index(event);
-        recallEngine.invalidate();
+        return associativeMemory.recall(query, existing, limit);
     }
 
     @Override

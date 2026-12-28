@@ -3,10 +3,14 @@ package com.jinjin.memory.infrastructure.persistence;
 import com.jinjin.memory.domain.MemoryEvent;
 
 import java.io.IOException;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public interface MemoryRepository {
     void append(MemoryEvent record) throws IOException;
@@ -16,6 +20,20 @@ public interface MemoryRepository {
     List<MemoryEvent> load() throws IOException;
 
     void rewrite(List<MemoryEvent> records) throws IOException;
+
+    default Map<String, MemoryEvent> findByIds(Collection<String> ids) throws IOException {
+        if (ids == null || ids.isEmpty()) {
+            return Map.of();
+        }
+        Set<String> wanted = new LinkedHashSet<>(ids);
+        Map<String, MemoryEvent> result = new LinkedHashMap<>();
+        for (MemoryEvent record : load()) {
+            if (!record.deleted() && wanted.contains(record.id())) {
+                result.put(record.id(), record);
+            }
+        }
+        return result;
+    }
 
     default Optional<MemoryEvent> findByIdPrefix(String idPrefix) throws IOException {
         return load().stream()

@@ -8,7 +8,6 @@ import com.jinjin.memory.domain.SelectedMemory;
 import com.jinjin.memory.infrastructure.util.TextNormalizer;
 import com.jinjin.memory.infrastructure.util.TokenEstimator;
 
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -20,25 +19,52 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Fuses multi-channel candidates (lexical, vector, temporal) via RRF,
- * applies abstention filtering, promotes/attaches timeline corrections,
- * deduplicates, and packs within K and maxTokens budgets.
+ * Fuses multi-channel candidates via weighted RRF with Sparse Associative Recall as the dominant primary channel
+ * and cosine vector demoted to a low-weight secondary signal.
+ * Applies abstention filtering, promotes/attaches timeline corrections, deduplicates, and packs within K and maxTokens budgets.
  */
 public class ContextPackSelector {
     private static final double RRF_K = 60.0;
+    private static final double WEIGHT_ASSOCIATIVE = 1.45;
     private static final double WEIGHT_LEXICAL = 1.0;
-    private static final double WEIGHT_VECTOR = 1.25;
     private static final double WEIGHT_TEMPORAL = 0.6;
-    private static final double MIN_VECTOR_SIMILARITY = 0.42;
-    private static final double STRONG_VECTOR_EVIDENCE = 0.55;
-    private static final double CORRECTION_PROMOTION_BOOST = 0.018;
+    private static final double WEIGHT_VECTOR = 0.45;
+
+    private static final double MIN_ASSOCIATIVE_SCORE = 0.03;
+    private static final double STRONG_ASSOCIATIVE_EVIDENCE = 0.06;
+    private static final double MIN_VECTOR_SIMILARITY = 0.50;
+    private static final double STRONG_VECTOR_EVIDENCE = 0.78;
+    private static final double CORRECTION_PROMOTION_BOOST = 0.022;
     private static final double SUPERSEDED_PENALTY = 0.72;
 
     public record VectorCandidate(MemoryEvent event, double similarity) {
     }
 
+    public record AssociativeCandidate(
+            MemoryEvent event,
+            double score,
+            String reason,
+            List<String> recallPath
+    ) {
+        public AssociativeCandidate {
+            reason = reason == null ? "" : reason;
+            recallPath = recallPath == null ? List.of() : List.copyOf(recallPath);
+        }
+    }
+
     public ContextPack select(
             RecallRequest request,
+            List<MemoryEvent> lexicalRanked,
+            List<VectorCandidate> vectorRanked,
+            List<MemoryEvent> temporalRanked,
+            Map<String, List<MemoryEvent>> topicTimelines
+    ) {
+        return select(request, List.of(), lexicalRanked, vectorRanked, temporalRanked, topicTimelines);
+    }
+
+    public ContextPack select(
+            RecallRequest request,
+            List<AssociativeCandidate> associativeRanked,
             List<MemoryEvent> lexicalRanked,
             List<VectorCandidate> vectorRanked,
             List<MemoryEvent> temporalRanked,
@@ -52,8 +78,29 @@ public class ContextPackSelector {
         SearchQueryProfile profile = SearchQueryProfile.of(request.cue());
         Map<String, CandidateAccumulator> pool = new LinkedHashMap<>();
 
-        // 1. Lexical channel (pg_trgm or keyword)
+        // 1. Primary dominant channel: Sparse Associative Spreading Recall
         int rank = 1;
+        for (AssociativeCandidate candidate : safeList(associativeRanked)) {
+            MemoryEvent event = candidate.event();
+            if (!passesHardFilters(event, request) || candidate.score() < MIN_ASSOCIATIVE_SCORE) {
+                continue;
+            }
+            CandidateAccumulator acc = pool.computeIfAbsent(event.id(), ignored -> new CandidateAccumulator(event));
+            acc.rrfScore += WEIGHT_ASSOCIATIVE / (RRF_K + rank);
+            acc.associativeScore = Math.max(acc.associativeScore, candidate.score());
+            if (!candidate.recallPath().isEmpty() && acc.associativePath.isEmpty()) {
+                acc.associativePath.addAll(candidate.recallPath());
+            }
+            if (!candidate.reason().isBlank()) {
+                acc.channels.add(candidate.reason());
+            } else {
+                acc.channels.add(String.format("稀疏联想#%d(%.2f)", rank, candidate.score()));
+            }
+            rank++;
+        }
+
+        // 2. Lexical anchor channel (pg_trgm or keyword)
+        rank = 1;
         for (MemoryEvent event : safeList(lexicalRanked)) {
             if (!passesHardFilters(event, request)) {
                 continue;
@@ -61,20 +108,6 @@ public class ContextPackSelector {
             CandidateAccumulator acc = pool.computeIfAbsent(event.id(), ignored -> new CandidateAccumulator(event));
             acc.rrfScore += WEIGHT_LEXICAL / (RRF_K + rank);
             acc.channels.add("关键词/模糊召回#" + rank);
-            rank++;
-        }
-
-        // 2. Vector channel (pgvector HNSW or local embedding)
-        rank = 1;
-        for (VectorCandidate candidate : safeList(vectorRanked)) {
-            MemoryEvent event = candidate.event();
-            if (!passesHardFilters(event, request) || candidate.similarity() < MIN_VECTOR_SIMILARITY) {
-                continue;
-            }
-            CandidateAccumulator acc = pool.computeIfAbsent(event.id(), ignored -> new CandidateAccumulator(event));
-            acc.rrfScore += WEIGHT_VECTOR / (RRF_K + rank);
-            acc.vectorSimilarity = Math.max(acc.vectorSimilarity, candidate.similarity());
-            acc.channels.add(String.format("向量召回#%d(%.2f)", rank, candidate.similarity()));
             rank++;
         }
 
@@ -91,22 +124,39 @@ public class ContextPackSelector {
             rank++;
         }
 
+        // 4. Demoted optional vector channel (strictly secondary to sparse associative + lexical)
+        rank = 1;
+        for (VectorCandidate candidate : safeList(vectorRanked)) {
+            MemoryEvent event = candidate.event();
+            if (!passesHardFilters(event, request) || candidate.similarity() < MIN_VECTOR_SIMILARITY) {
+                continue;
+            }
+            CandidateAccumulator acc = pool.computeIfAbsent(event.id(), ignored -> new CandidateAccumulator(event));
+            acc.rrfScore += WEIGHT_VECTOR / (RRF_K + rank);
+            acc.vectorSimilarity = Math.max(acc.vectorSimilarity, candidate.similarity());
+            acc.channels.add(String.format("向量辅助#%d(%.2f)", rank, candidate.similarity()));
+            rank++;
+        }
+
         if (pool.isEmpty()) {
             return ContextPack.empty(request.cue(), request.maxTokens());
         }
 
-        // 4. Lexical profile scoring + abstention gate
+        // 5. Lexical profile scoring + abstention gate (associative spreading enables verified multi-hop recall)
         Map<String, CandidateAccumulator> evidenced = new LinkedHashMap<>();
         for (CandidateAccumulator acc : pool.values()) {
             List<String> lexicalReasons = new ArrayList<>();
             double lexicalScore = request.cue().isBlank() ? 0.0 : profile.lexicalScore(acc.event, lexicalReasons);
             boolean hasEvidence = request.cue().isBlank()
                     ? acc.temporalMatched
-                    : (profile.hasSufficientEvidence(acc.event) || acc.vectorSimilarity >= STRONG_VECTOR_EVIDENCE);
+                    : (acc.associativeScore >= STRONG_ASSOCIATIVE_EVIDENCE
+                    || profile.hasSufficientEvidence(acc.event)
+                    || acc.vectorSimilarity >= STRONG_VECTOR_EVIDENCE);
             if (!hasEvidence) {
                 continue;
             }
             acc.finalScore = acc.rrfScore
+                    + (Math.min(acc.associativeScore, 2.0) * 0.008)
                     + (lexicalScore / 2500.0)
                     + (acc.event.confidence() * 0.002);
             acc.reasons.addAll(acc.channels);
@@ -118,10 +168,10 @@ public class ContextPackSelector {
             return ContextPack.empty(request.cue(), request.maxTokens());
         }
 
-        // 5. Correction-aware timeline enrichment
+        // 6. Correction-aware timeline enrichment
         applyTimelineCorrections(evidenced, topicTimelines, request);
 
-        // 6. Rank, deduplicate, and pack under topK + maxTokens budget
+        // 7. Rank, deduplicate, and pack under topK + maxTokens budget
         List<CandidateAccumulator> ordered = evidenced.values().stream()
                 .sorted(Comparator.comparingDouble((CandidateAccumulator acc) -> acc.finalScore).reversed()
                         .thenComparing(acc -> acc.event.learnedAt(), Comparator.reverseOrder()))
@@ -162,7 +212,7 @@ public class ContextPackSelector {
                     roundScore(acc.finalScore * 1000.0),
                     acc.event.confidence(),
                     String.join("；", acc.reasons.stream().distinct().limit(6).toList()),
-                    buildRecallPath(acc.event),
+                    buildRecallPath(acc),
                     acc.supersededByEventId,
                     acc.latestCorrectionContent,
                     entryTokens
@@ -256,7 +306,11 @@ public class ContextPackSelector {
         return true;
     }
 
-    private static List<String> buildRecallPath(MemoryEvent event) {
+    private static List<String> buildRecallPath(CandidateAccumulator acc) {
+        if (!acc.associativePath.isEmpty()) {
+            return List.copyOf(new LinkedHashSet<>(acc.associativePath));
+        }
+        MemoryEvent event = acc.event;
         LinkedHashSet<String> path = new LinkedHashSet<>();
         if (event.schemaLabel() != null && !event.schemaLabel().isBlank()) {
             path.add(event.schemaLabel());
@@ -285,8 +339,10 @@ public class ContextPackSelector {
         private final MemoryEvent event;
         private double rrfScore;
         private double finalScore;
+        private double associativeScore;
         private double vectorSimilarity;
         private boolean temporalMatched;
+        private final List<String> associativePath = new ArrayList<>();
         private final List<String> channels = new ArrayList<>();
         private final List<String> reasons = new ArrayList<>();
         private String supersededByEventId = "";

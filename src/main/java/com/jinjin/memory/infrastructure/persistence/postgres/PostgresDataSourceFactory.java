@@ -17,6 +17,10 @@ import java.util.logging.Logger;
 public final class PostgresDataSourceFactory {
     private static final Logger LOGGER = Logger.getLogger(PostgresDataSourceFactory.class.getName());
     private static final String SCHEMA_RESOURCE = "/db/V1__init_schema.sql";
+    private static final List<String> SCHEMA_RESOURCES = List.of(
+            "/db/V1__init_schema.sql",
+            "/db/V2__associative_schema.sql"
+    );
 
     private PostgresDataSourceFactory() {
     }
@@ -37,8 +41,10 @@ public final class PostgresDataSourceFactory {
     }
 
     public static void initializeSchema(DataSource dataSource) throws IOException {
-        String sql = loadSchemaSql();
-        List<String> statements = splitSqlStatements(sql);
+        List<String> statements = new ArrayList<>();
+        for (String resource : SCHEMA_RESOURCES) {
+            statements.addAll(splitSqlStatements(loadSchemaSql(resource)));
+        }
         try (Connection connection = dataSource.getConnection();
              Statement statement = connection.createStatement()) {
             for (String ddl : statements) {
@@ -51,9 +57,13 @@ public final class PostgresDataSourceFactory {
     }
 
     static String loadSchemaSql() throws IOException {
-        try (InputStream stream = PostgresDataSourceFactory.class.getResourceAsStream(SCHEMA_RESOURCE)) {
+        return loadSchemaSql(SCHEMA_RESOURCE);
+    }
+
+    static String loadSchemaSql(String resource) throws IOException {
+        try (InputStream stream = PostgresDataSourceFactory.class.getResourceAsStream(resource)) {
             if (stream == null) {
-                throw new IOException("未找到 Schema 资源文件: " + SCHEMA_RESOURCE);
+                throw new IOException("未找到 Schema 资源文件: " + resource);
             }
             return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
         }
