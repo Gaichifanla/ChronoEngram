@@ -217,20 +217,27 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                     }
                 }
             }
-            // 2. Fallback to GIN pg_trgm index (% operator) only when exact term lookup found no seeds
-            if (cue.length() < 2) {
+            // 2. Fallback to GIN pg_trgm index (% and LIKE ANY) only when exact term lookup found no seeds
+            if (cue.length() < 2 && terms.isEmpty()) {
                 return List.of();
             }
+            List<String> likePatterns = terms.stream()
+                    .filter(t -> t.length() >= 2 && t.length() <= 8)
+                    .limit(8)
+                    .map(t -> "%" + t + "%")
+                    .toList();
             String fuzzySql = "SELECT id, unit_type, label, doc_freq, activation_count, stability, created_at, last_activated_at "
                     + "FROM assoc_units "
-                    + "WHERE namespace = ? AND LENGTH(normalized_label) >= 2 AND normalized_label % ? "
-                    + "ORDER BY similarity(normalized_label, ?) DESC, LENGTH(normalized_label) DESC "
+                    + "WHERE namespace = ? AND LENGTH(normalized_label) >= 2 "
+                    + "  AND (normalized_label % ? OR normalized_label LIKE ANY(?)) "
+                    + "ORDER BY similarity(normalized_label, ?) DESC, LENGTH(normalized_label) ASC "
                     + "LIMIT ?";
             try (PreparedStatement ps = connection.prepareStatement(fuzzySql)) {
                 ps.setString(1, namespace);
                 ps.setString(2, cue);
-                ps.setString(3, cue);
-                ps.setInt(4, effectiveLimit);
+                ps.setArray(3, PostgresJdbc.toTextArray(connection, likePatterns));
+                ps.setString(4, cue);
+                ps.setInt(5, effectiveLimit);
                 List<MemoryUnit> fuzzyHits = readUnits(ps);
                 fuzzyHits.forEach(this::cacheUnit);
                 return fuzzyHits;

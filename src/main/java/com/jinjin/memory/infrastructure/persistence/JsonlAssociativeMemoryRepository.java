@@ -111,16 +111,29 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
             }
         }
         // 2. Only fall back to linear substring / fuzzy bigram scan when exact term lookup found no seeds
-        if (matchedById.isEmpty() && !cue.isBlank()) {
+        if (matchedById.isEmpty() && (!cue.isBlank() || !termSet.isEmpty())) {
             for (Map.Entry<String, MemoryUnit> entry : unitsByNormalizedLabel.entrySet()) {
                 String normLabel = entry.getKey();
                 if (normLabel.length() < 2) {
                     continue;
                 }
                 MemoryUnit unit = entry.getValue();
-                if (cue.contains(normLabel)) {
+                if (!cue.isBlank() && cue.contains(normLabel)) {
                     matchedById.put(unit.id(), new ScoredUnit(unit, 1.5 + Math.min(0.5, normLabel.length() * 0.05)));
-                } else {
+                    continue;
+                }
+                double bestTermRatio = 0.0;
+                for (String term : termSet) {
+                    if (term.length() >= 2 && normLabel.contains(term)) {
+                        double ratio = (double) term.length() / normLabel.length();
+                        if (ratio > bestTermRatio) {
+                            bestTermRatio = ratio;
+                        }
+                    }
+                }
+                if (bestTermRatio >= 0.45) {
+                    matchedById.put(unit.id(), new ScoredUnit(unit, 0.8 + bestTermRatio * 0.6));
+                } else if (!cue.isBlank()) {
                     double sim = TextNormalizer.bigramJaccard(cue, normLabel);
                     if (sim >= 0.30) {
                         matchedById.put(unit.id(), new ScoredUnit(unit, sim));

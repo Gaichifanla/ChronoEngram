@@ -251,12 +251,55 @@ public class AssociativeConsolidator {
                     ? batch
                     : memoryRepository.findByTopicKeys(touchedTopics);
 
-            List<MemoryEventRelation> relevantRelations = timelineRepository.loadRelations().stream()
+            List<MemoryEventRelation> allRelations = timelineRepository.loadRelations();
+            Set<String> existingRelationPairs = new LinkedHashSet<>();
+            for (MemoryEventRelation rel : allRelations) {
+                existingRelationPairs.add(rel.fromEventId() + "->" + rel.toEventId());
+            }
+
+            List<MemoryEventRelation> relevantRelations = new ArrayList<>(allRelations.stream()
                     .filter(rel -> rel.type() == EventRelationType.CORRECTS
                             || rel.type() == EventRelationType.UPDATES
                             || rel.type() == EventRelationType.CONFIRMS)
                     .filter(rel -> major || batchIds.contains(rel.fromEventId()) || batchIds.contains(rel.toEventId()))
-                    .toList();
+                    .toList());
+
+            // Repair any missing timeline relations if a foreground write crashed after durable event append
+            Map<String, List<MemoryEvent>> byTopic = topicEvents.stream()
+                    .filter(e -> !e.deleted() && e.topicKey() != null && !e.topicKey().isBlank())
+                    .collect(Collectors.groupingBy(MemoryEvent::topicKey, LinkedHashMap::new, Collectors.toList()));
+            for (List<MemoryEvent> timeline : byTopic.values()) {
+                timeline.sort(Comparator.comparing(MemoryEvent::learnedAt));
+                for (int i = 1; i < timeline.size(); i++) {
+                    MemoryEvent prev = timeline.get(i - 1);
+                    MemoryEvent curr = timeline.get(i);
+                    String pairKey = prev.id() + "->" + curr.id();
+                    if (!existingRelationPairs.contains(pairKey)) {
+                        EventRelationType relType = switch (curr.eventType()) {
+                            case CONFIRMATION -> EventRelationType.CONFIRMS;
+                            case CORRECTION -> EventRelationType.CORRECTS;
+                            case UPDATE -> EventRelationType.UPDATES;
+                            case RECALL -> EventRelationType.RECALLS;
+                            default -> EventRelationType.SAME_TOPIC;
+                        };
+                        MemoryEventRelation repaired = new MemoryEventRelation(
+                                "rel-repair-" + prev.id() + "-" + curr.id(),
+                                curr.topicKey(),
+                                prev.id(),
+                                curr.id(),
+                                relType,
+                                Math.min(prev.confidence(), curr.confidence())
+                        );
+                        timelineRepository.append(repaired);
+                        existingRelationPairs.add(pairKey);
+                        if (relType == EventRelationType.CORRECTS
+                                || relType == EventRelationType.UPDATES
+                                || relType == EventRelationType.CONFIRMS) {
+                            relevantRelations.add(repaired);
+                        }
+                    }
+                }
+            }
 
             // Load postings for any neighbor events not already fetched
             Set<String> extraEventIds = new LinkedHashSet<>();
@@ -296,9 +339,6 @@ public class AssociativeConsolidator {
             // 4. Weave cross-event TEMPORAL synapses along sequential same-topic events
             Map<DirectedEdge, Long> temporalEdgeCounts = new LinkedHashMap<>();
             Map<DirectedEdge, Double> temporalBoostByEdge = new HashMap<>();
-            Map<String, List<MemoryEvent>> byTopic = topicEvents.stream()
-                    .filter(e -> !e.deleted() && e.topicKey() != null && !e.topicKey().isBlank())
-                    .collect(Collectors.groupingBy(MemoryEvent::topicKey, LinkedHashMap::new, Collectors.toList()));
 
             for (List<MemoryEvent> timeline : byTopic.values()) {
                 timeline.sort(Comparator.comparing((MemoryEvent e) -> e.occurredTime().start())

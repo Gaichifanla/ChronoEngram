@@ -110,7 +110,72 @@ class ContextPackSelectorTest {
         assertEquals(0, pack.totalEstimatedTokens());
     }
 
+    @Test
+    void correctionBoostInOneTopicDoesNotHijackExactMatchInAnotherTopic() {
+        MemoryEvent chronoArch = eventWithEntities("e-chrono", "ChronoEngram架构", EventType.OBSERVATION,
+                "ChronoEngram项目采用PostgreSQL16和pgvector，MCP做成了独立解耦模块。",
+                List.of("ChronoEngram", "PostgreSQL", "pgvector", "MCP"),
+                Instant.parse("2026-12-20T01:00:00Z"));
+        MemoryEvent orderObs = eventWithEntities("e-order-1", "订单服务迁移", EventType.OBSERVATION,
+                "我打算2026年12月20日把订单服务从MySQL迁到PostgreSQL，主要担心双写一致性。",
+                List.of("订单服务", "MySQL", "PostgreSQL"),
+                Instant.parse("2026-12-20T02:00:00Z"));
+        MemoryEvent orderCorr = eventWithEntities("e-order-2", "订单服务迁移", EventType.CORRECTION,
+                "订单服务迁移推迟到2027年1月15日，双写方案改为CDC同步。",
+                List.of("订单服务", "PostgreSQL", "CDC"),
+                Instant.parse("2026-12-20T03:00:00Z"));
+
+        // Even when associative spreading pulls orderObs & orderCorr via shared PostgreSQL,
+        // chronoArch (rank #1 associative + rank #1 lexical) must stay #1.
+        ContextPack pack = selector.select(
+                RecallRequest.of("ChronoEngram数据库和MCP架构", 3, 1500),
+                List.of(
+                        new ContextPackSelector.AssociativeCandidate(chronoArch, 0.85, "assoc#1", List.of("ChronoEngram", "MCP")),
+                        new ContextPackSelector.AssociativeCandidate(orderObs, 0.25, "assoc#2", List.of("PostgreSQL")),
+                        new ContextPackSelector.AssociativeCandidate(orderCorr, 0.22, "assoc#3", List.of("PostgreSQL"))
+                ),
+                List.of(chronoArch),
+                List.of(),
+                List.of(),
+                Map.of("订单服务迁移", List.of(orderObs, orderCorr))
+        );
+
+        assertFalse(pack.abstained());
+        assertEquals("e-chrono", pack.selectedMemories().getFirst().eventId(),
+                "CORRECTION boost on an unrelated topic must not hijack an exact-match rank #1 memory");
+    }
+
+    @Test
+    void preservesSameContentWithDifferentEntitiesInContextPack() {
+        MemoryEvent roomA = eventWithEntities("e-a", "日常巡检", EventType.OBSERVATION,
+                "今天完成巡检。", List.of("甲机房"), Instant.parse("2026-12-20T09:00:00Z"));
+        MemoryEvent roomB = eventWithEntities("e-b", "日常巡检", EventType.OBSERVATION,
+                "今天完成巡检。", List.of("乙机房"), Instant.parse("2026-12-20T09:01:00Z"));
+
+        ContextPack pack = selector.select(
+                RecallRequest.of("日常巡检", 5, 1500),
+                List.of(roomA, roomB),
+                List.of(),
+                List.of(),
+                Map.of()
+        );
+
+        assertEquals(2, pack.selectedMemories().size(),
+                "Memories with identical content but distinct entities must both be retained");
+    }
+
     private static MemoryEvent event(String id, String topic, EventType type, String content, Instant learnedAt) {
+        return eventWithEntities(id, topic, type, content, List.of(), learnedAt);
+    }
+
+    private static MemoryEvent eventWithEntities(
+            String id,
+            String topic,
+            EventType type,
+            String content,
+            List<String> entities,
+            Instant learnedAt
+    ) {
         return new MemoryEvent(
                 id,
                 topic,
@@ -118,7 +183,7 @@ class ContextPackSelectorTest {
                 content,
                 content,
                 List.of(),
-                List.of(),
+                entities,
                 "",
                 "",
                 "",

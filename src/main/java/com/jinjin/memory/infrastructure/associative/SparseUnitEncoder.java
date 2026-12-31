@@ -170,12 +170,25 @@ public class SparseUnitEncoder {
             } else if (normLabel.contains(normalizedCue) && normalizedCue.length() >= 2) {
                 matchFactor = 0.85;
             } else {
-                double sim = Math.max(
-                        TextNormalizer.bigramJaccard(normalizedCue, normLabel),
-                        TextNormalizer.bigramJaccard(normalizedQuery, normLabel)
-                );
-                if (sim >= 0.34) {
-                    matchFactor = sim * 0.78;
+                double bestSubRatio = 0.0;
+                for (String term : queryTerms) {
+                    if (term.length() >= 2 && normLabel.contains(term)) {
+                        double ratio = (double) term.length() / normLabel.length();
+                        if (ratio > bestSubRatio) {
+                            bestSubRatio = ratio;
+                        }
+                    }
+                }
+                if (bestSubRatio >= 0.45) {
+                    matchFactor = bestSubRatio * 0.78;
+                } else {
+                    double sim = Math.max(
+                            TextNormalizer.bigramJaccard(normalizedCue, normLabel),
+                            TextNormalizer.bigramJaccard(normalizedQuery, normLabel)
+                    );
+                    if (sim >= 0.34) {
+                        matchFactor = sim * 0.78;
+                    }
                 }
             }
             if (matchFactor > 0.0) {

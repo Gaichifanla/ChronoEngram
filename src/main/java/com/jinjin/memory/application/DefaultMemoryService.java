@@ -20,6 +20,8 @@ import com.jinjin.memory.domain.LifeSeedResult;
 import com.jinjin.memory.domain.BenchmarkQuestion;
 import com.jinjin.memory.domain.BenchmarkReport;
 import com.jinjin.memory.domain.BenchmarkCategoryResult;
+import com.jinjin.memory.domain.ConsolidationReport;
+import com.jinjin.memory.infrastructure.associative.AssociativeConsolidator;
 import com.jinjin.memory.infrastructure.associative.AssociativeMemoryEngine;
 import com.jinjin.memory.infrastructure.persistence.MemoryGraphRepository;
 import com.jinjin.memory.infrastructure.persistence.MemoryRepository;
@@ -43,21 +45,37 @@ import com.jinjin.memory.infrastructure.util.TextNormalizer;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.stream.Collectors;
-import java.util.LinkedHashMap;
 
 public class DefaultMemoryService implements MemoryEngine, MemoryCommandService, MemoryQueryService {
+    private static final Logger LOGGER = Logger.getLogger(DefaultMemoryService.class.getName());
     private static final int EMBED_BATCH_SIZE = 32;
     private static final int SEARCH_CANDIDATE_CAP = 6000;
     private static final int SEARCH_RECENT_FALLBACK = 4000;
+    static final long DUPLICATE_RETRY_WINDOW_SECONDS = 5L;
+
+    private record PendingIndexRepair(
+            MemoryEvent event,
+            Optional<MemoryEvent> previous,
+            boolean needsTimeline,
+            boolean needsGraph,
+            boolean needsAssociative
+    ) {
+    }
 
     private final MemoryRepository repository;
     private final MemoryGraphRepository graphRepository;
@@ -71,12 +89,13 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     private final SearchEngine searchEngine;
     private final HierarchicalRecallEngine recallEngine;
     private final AssociativeMemoryEngine associativeMemory;
-    private final com.jinjin.memory.infrastructure.associative.AssociativeConsolidator associativeConsolidator;
+    private final AssociativeConsolidator associativeConsolidator;
     private final HybridRecallPipeline recallPipeline;
     private final Path keywordIndexFile;
     private final boolean associativeEnabled;
     private final AutoTagger fallbackTagger = new AutoTagger();
     private final SnowflakeIdGenerator idGenerator;
+    private final ConcurrentHashMap<String, PendingIndexRepair> pendingIndexRepairs = new ConcurrentHashMap<>();
 
     private KeywordIndex keywordIndex = new KeywordIndex(Map.of());
 
@@ -115,7 +134,7 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
             SearchEngine searchEngine,
             HierarchicalRecallEngine recallEngine,
             AssociativeMemoryEngine associativeMemory,
-            com.jinjin.memory.infrastructure.associative.AssociativeConsolidator associativeConsolidator,
+            AssociativeConsolidator associativeConsolidator,
             HybridRecallPipeline recallPipeline,
             Path keywordIndexFile,
             boolean associativeEnabled
@@ -183,19 +202,179 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
             return previous.get();
         }
 
+        // Durable Source-of-Truth commit first; if primary persistence fails, propagate cleanly.
         repository.append(record);
-        timelineIndexer.index(record, previous);
-        indexer.index(record);
-        recallEngine.invalidate();
+
+        // Derived secondary indexes run with fault isolation so durable events are never lost
+        // and any partial indexing failure is tracked for idempotent repair / background backfill.
+        boolean timelineFailed = false;
+        boolean graphFailed = false;
+        boolean associativeFailed = false;
+
+        try {
+            timelineIndexer.index(record, previous);
+        } catch (IOException | RuntimeException e) {
+            timelineFailed = true;
+            LOGGER.log(Level.WARNING, "写入时间轴索引失败（已记录待补偿修复）, eventId=" + record.id(), e);
+        }
+
+        try {
+            indexer.index(record);
+            recallEngine.invalidate();
+        } catch (IOException | RuntimeException e) {
+            graphFailed = true;
+            LOGGER.log(Level.WARNING, "写入分层图索引失败（已记录待补偿修复）, eventId=" + record.id(), e);
+        }
+
         if (associativeEnabled) {
-            associativeMemory.learn(record);
+            try {
+                associativeMemory.learn(record);
+            } catch (IOException | RuntimeException e) {
+                associativeFailed = true;
+                LOGGER.log(Level.WARNING, "写入稀疏联想索引失败（已记录待补偿修复）, eventId=" + record.id(), e);
+            }
+        }
+
+        if (timelineFailed || graphFailed || associativeFailed) {
+            pendingIndexRepairs.put(
+                    record.id(),
+                    new PendingIndexRepair(record, previous, timelineFailed, graphFailed, associativeFailed)
+            );
         }
         return record;
     }
 
-    private static boolean isExactDuplicate(MemoryEvent existing, MemoryEvent incoming) {
-        return existing.eventType() == incoming.eventType()
-                && TextNormalizer.normalize(existing.content()).equals(TextNormalizer.normalize(incoming.content()));
+    /**
+     * Retries any secondary index updates that failed after durable primary event persistence.
+     */
+    public int repairPendingIndexes() {
+        if (pendingIndexRepairs.isEmpty()) {
+            return 0;
+        }
+        int repaired = 0;
+        for (String eventId : List.copyOf(pendingIndexRepairs.keySet())) {
+            PendingIndexRepair task = pendingIndexRepairs.get(eventId);
+            if (task == null) {
+                continue;
+            }
+            boolean needsTimeline = task.needsTimeline();
+            boolean needsGraph = task.needsGraph();
+            boolean needsAssociative = task.needsAssociative();
+
+            if (needsTimeline) {
+                try {
+                    timelineIndexer.index(task.event(), task.previous());
+                    needsTimeline = false;
+                } catch (IOException | RuntimeException e) {
+                    LOGGER.log(Level.WARNING, "补偿修复时间轴索引失败, eventId=" + eventId, e);
+                }
+            }
+            if (needsGraph) {
+                try {
+                    indexer.index(task.event());
+                    recallEngine.invalidate();
+                    needsGraph = false;
+                } catch (IOException | RuntimeException e) {
+                    LOGGER.log(Level.WARNING, "补偿修复分层图索引失败, eventId=" + eventId, e);
+                }
+            }
+            if (needsAssociative && associativeEnabled) {
+                try {
+                    associativeMemory.learn(task.event());
+                    needsAssociative = false;
+                } catch (IOException | RuntimeException e) {
+                    LOGGER.log(Level.WARNING, "补偿修复稀疏联想索引失败, eventId=" + eventId, e);
+                }
+            } else {
+                needsAssociative = false;
+            }
+
+            if (!needsTimeline && !needsGraph && !needsAssociative) {
+                pendingIndexRepairs.remove(eventId);
+                repaired++;
+            } else {
+                pendingIndexRepairs.put(eventId, new PendingIndexRepair(
+                        task.event(), task.previous(), needsTimeline, needsGraph, needsAssociative
+                ));
+            }
+        }
+        return repaired;
+    }
+
+    public int pendingIndexRepairCount() {
+        return pendingIndexRepairs.size();
+    }
+
+    /**
+     * Lossless idempotency guard: only suppresses accidental identical retries within a tight window
+     * when every semantic field (type, topic, content, entities, tags, source, occurredTime) matches.
+     */
+    static boolean isExactDuplicate(MemoryEvent existing, MemoryEvent incoming) {
+        if (existing == null || incoming == null) {
+            return false;
+        }
+        if (existing.eventType() != incoming.eventType()) {
+            return false;
+        }
+        if (existing.learnedAt() == null || incoming.learnedAt() == null) {
+            return false;
+        }
+        long deltaSeconds = Math.abs(Duration.between(existing.learnedAt(), incoming.learnedAt()).toSeconds());
+        if (deltaSeconds > DUPLICATE_RETRY_WINDOW_SECONDS) {
+            return false;
+        }
+        if (!TextNormalizer.normalize(existing.topicKey()).equals(TextNormalizer.normalize(incoming.topicKey()))) {
+            return false;
+        }
+        if (!TextNormalizer.normalize(existing.content()).equals(TextNormalizer.normalize(incoming.content()))) {
+            return false;
+        }
+        if (!normalizedSet(existing.entities()).equals(normalizedSet(incoming.entities()))) {
+            return false;
+        }
+        if (!normalizedSet(existing.tags()).equals(normalizedSet(incoming.tags()))) {
+            return false;
+        }
+        String existingSource = existing.source() == null ? "" : existing.source().trim().toLowerCase(Locale.ROOT);
+        String incomingSource = incoming.source() == null ? "" : incoming.source().trim().toLowerCase(Locale.ROOT);
+        if (!existingSource.equals(incomingSource)) {
+            return false;
+        }
+        return sameOccurredSemantics(existing.occurredTime(), incoming.occurredTime());
+    }
+
+    private static boolean sameOccurredSemantics(TemporalRange left, TemporalRange right) {
+        if (left == null && right == null) {
+            return true;
+        }
+        if (left == null || right == null) {
+            return false;
+        }
+        if (left.precision() != right.precision()) {
+            return false;
+        }
+        if (!TextNormalizer.normalize(left.originalExpression())
+                .equals(TextNormalizer.normalize(right.originalExpression()))) {
+            return false;
+        }
+        if (left.start() == null || right.start() == null) {
+            return left.start() == right.start();
+        }
+        return Math.abs(Duration.between(left.start(), right.start()).toSeconds()) <= DUPLICATE_RETRY_WINDOW_SECONDS;
+    }
+
+    private static Set<String> normalizedSet(List<String> values) {
+        if (values == null || values.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> set = new LinkedHashSet<>();
+        for (String value : values) {
+            String norm = TextNormalizer.normalize(value);
+            if (!norm.isBlank()) {
+                set.add(norm);
+            }
+        }
+        return set;
     }
 
     private static List<String> mergeDistinct(List<String> first, List<String> second) {
@@ -337,11 +516,12 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     }
 
     @Override
-    public com.jinjin.memory.domain.ConsolidationReport consolidateAssociativeMemory(boolean major) throws IOException {
+    public ConsolidationReport consolidateAssociativeMemory(boolean major) throws IOException {
         if (associativeConsolidator == null) {
             throw new IllegalStateException("稀疏联想巩固器未初始化。");
         }
-        return associativeConsolidator.consolidate(major);
+        repairPendingIndexes();
+        return associativeConsolidator.consolidateSmart(major);
     }
 
     @Override

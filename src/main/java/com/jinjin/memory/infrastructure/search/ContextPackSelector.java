@@ -34,7 +34,7 @@ public class ContextPackSelector {
     private static final double STRONG_ASSOCIATIVE_EVIDENCE = 0.06;
     private static final double MIN_VECTOR_SIMILARITY = 0.50;
     private static final double STRONG_VECTOR_EVIDENCE = 0.78;
-    private static final double CORRECTION_PROMOTION_BOOST = 0.022;
+    private static final double CORRECTION_PROMOTION_BOOST = 0.004;
     private static final double SUPERSEDED_PENALTY = 0.72;
 
     public record VectorCandidate(MemoryEvent event, double similarity) {
@@ -184,8 +184,8 @@ public class ContextPackSelector {
         boolean truncated = false;
 
         for (CandidateAccumulator acc : ordered) {
-            String contentKey = TextNormalizer.normalize(acc.event.content());
-            if (!contentKey.isBlank() && !seenContent.add(contentKey)) {
+            String dedupKey = selectionDedupKey(acc.event);
+            if (!dedupKey.isBlank() && !seenContent.add(dedupKey)) {
                 continue;
             }
 
@@ -231,6 +231,21 @@ public class ContextPackSelector {
         return new ContextPack(effectiveCue, List.copyOf(selected), totalTokens, request.maxTokens(), truncated, false);
     }
 
+    private static String selectionDedupKey(MemoryEvent event) {
+        String contentKey = TextNormalizer.normalize(event.content());
+        if (contentKey.isBlank()) {
+            return "";
+        }
+        String entitiesKey = event.entities().stream()
+                .map(TextNormalizer::normalize)
+                .filter(s -> !s.isBlank())
+                .sorted()
+                .distinct()
+                .reduce((a, b) -> a + "," + b)
+                .orElse("");
+        return contentKey + "|" + entitiesKey;
+    }
+
     private void applyTimelineCorrections(
             Map<String, CandidateAccumulator> evidenced,
             Map<String, List<MemoryEvent>> topicTimelines,
@@ -252,6 +267,9 @@ public class ContextPackSelector {
                     .ifPresent(latest -> latestRevisionByTopic.put(topic, latest));
         }
 
+        // First pass: mark superseded events and record the strongest pre-penalty score per topic
+        Map<String, Double> maxSupersededScoreByTopic = new HashMap<>();
+        Set<String> topicsWithLatestInEvidenced = new HashSet<>();
         List<CandidateAccumulator> snapshot = new ArrayList<>(evidenced.values());
         for (CandidateAccumulator acc : snapshot) {
             String topic = acc.event.topicKey();
@@ -263,28 +281,33 @@ public class ContextPackSelector {
                 continue;
             }
             if (latest.id().equals(acc.event.id())) {
-                acc.finalScore += CORRECTION_PROMOTION_BOOST;
-                acc.reasons.add("时间轴最新更正置顶");
+                topicsWithLatestInEvidenced.add(topic);
                 continue;
             }
             if (latest.learnedAt().isAfter(acc.event.learnedAt())) {
-                double baseScoreBeforePenalty = acc.finalScore;
+                maxSupersededScoreByTopic.merge(topic, acc.finalScore, Math::max);
                 acc.supersededByEventId = latest.id();
                 acc.latestCorrectionContent = latest.content();
                 acc.finalScore *= SUPERSEDED_PENALTY;
                 acc.reasons.add("已被后续更正(" + latest.id() + ")");
-
-                if (passesHardFilters(latest, request)) {
-                    CandidateAccumulator revisionAcc = evidenced.computeIfAbsent(
-                            latest.id(),
-                            ignored -> new CandidateAccumulator(latest)
-                    );
-                    double promotedScore = Math.max(revisionAcc.finalScore, baseScoreBeforePenalty)
-                            + CORRECTION_PROMOTION_BOOST;
-                    revisionAcc.finalScore = promotedScore;
-                    revisionAcc.reasons.add("时间轴最新更正置顶");
-                }
             }
+        }
+
+        // Second pass: promote each topic's latest revision AT MOST ONCE (prevents multi-event boost stacking)
+        Set<String> topicsToPromote = new LinkedHashSet<>(topicsWithLatestInEvidenced);
+        topicsToPromote.addAll(maxSupersededScoreByTopic.keySet());
+        for (String topic : topicsToPromote) {
+            MemoryEvent latest = latestRevisionByTopic.get(topic);
+            if (latest == null || !passesHardFilters(latest, request)) {
+                continue;
+            }
+            double supersededMax = maxSupersededScoreByTopic.getOrDefault(topic, 0.0);
+            CandidateAccumulator revisionAcc = evidenced.computeIfAbsent(
+                    latest.id(),
+                    ignored -> new CandidateAccumulator(latest)
+            );
+            revisionAcc.finalScore = Math.max(revisionAcc.finalScore, supersededMax) + CORRECTION_PROMOTION_BOOST;
+            revisionAcc.reasons.add("时间轴最新更正置顶");
         }
     }
 

@@ -13,7 +13,7 @@ ChronoEngram（时忆）是一个**数据库原生的无损长期记忆存储与
 - **无损双时间事件流**：每条 `MemoryEvent` 同时记录发生时间（`occurredTime`）与得知时间（`learnedAt`），`CONFIRMATION` / `CORRECTION` / `UPDATE` 以不可变事件追加，永不覆写历史。
 - **稀疏联想记忆主导通道**（详述见 [稀疏联想引擎设计](docs/sparse-associative-engine.md)）：
   - **开放域稀疏编码**：零正则 $O(N)$ `SparseUnitEncoder` 自动抽取 `ENTITY / CONCEPT / FEATURE / THEME / SCHEMA` 稀疏单元，不依赖外部 LLM。
-  - **无损倒排 + 有向联想图**：`assoc_units` + `assoc_synapses` + `assoc_engram_postings`；写入纯增量 $O(1)$，召回采用 **有向条件概率 × IDF** 与词性传导衰减，支持 2~3 跳可解释联想。
+  - **无损倒排 + 有向联想图**：`assoc_units` + `assoc_synapses` + `assoc_engram_postings`；写入相对历史数据总量 $N$ 为 $O(1)$ 增量落库（不扫描历史表），单条事件局部共现构边复杂度为 $O(k^2)$，且受 `MAX_UNITS_PER_EVENT = 16` 硬封顶（单条最多产生 $16 \times 15 = 240$ 条局部有向边）；召回采用 **有向条件概率 × IDF** 与词性传导衰减，支持 2~3 跳可解释联想。
   - **Super-Hub 自动隔离**：高频泛词（`doc_freq >= 20` 且语料占比 `> 12%`）自动断开联想扩散边但完整保留倒排索引，防止串台同时保证无损。
   - **PostgreSQL 16 单次往返扩散**：单条 `WITH RECURSIVE + CROSS JOIN LATERAL` SQL 完成多跳扩散、Hub 抑制与有界倒排打分；读路径激活计数采用无锁异步合并刷盘。
   - **余弦向量降级为可选辅助**：默认关闭（`chrono.vector.enabled=false`），稀疏联想与词法/时间轴共同构成确定性主检索栈。
