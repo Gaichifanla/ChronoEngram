@@ -49,6 +49,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -469,6 +470,92 @@ class DefaultMemoryServiceReliabilityTest {
                 "Stale snapshot in background consolidator must NOT resurrect graph TRACE node");
         assertTrue(fixture.timelineRepo.loadRelations().isEmpty(),
                 "Stale snapshot in background consolidator must NOT resurrect timeline relations");
+    }
+
+    @Test
+    void jsonlRebuildSerializesAgainstConcurrentDeleteAndReadsPrimaryFileInConstantLoads(@TempDir Path tempDir) throws Exception {
+        JsonlMemoryRepository rawMemoryRepo = new JsonlMemoryRepository(tempDir.resolve("memories.jsonl"));
+        AtomicInteger loadCalls = new AtomicInteger();
+        MemoryRepository countingRepo = new MemoryRepository() {
+            @Override public void append(MemoryEvent record) throws IOException { rawMemoryRepo.append(record); }
+            @Override public void appendAll(List<MemoryEvent> records) throws IOException { rawMemoryRepo.appendAll(records); }
+            @Override public List<MemoryEvent> load() throws IOException {
+                loadCalls.incrementAndGet();
+                return rawMemoryRepo.load();
+            }
+            @Override public void rewrite(List<MemoryEvent> records) throws IOException { rawMemoryRepo.rewrite(records); }
+        };
+
+        JsonlMemoryGraphRepository graphRepo = new JsonlMemoryGraphRepository(tempDir.resolve("graph"));
+        JsonlMemoryTimelineRepository timelineRepo = new JsonlMemoryTimelineRepository(tempDir.resolve("timeline"));
+        JsonlAssociativeMemoryRepository assocRepo = new JsonlAssociativeMemoryRepository(tempDir.resolve("associative"));
+        AssociativeMemoryEngine assocEngine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
+        MemoryIndexer indexer = new MemoryIndexer(graphRepo);
+        HierarchicalRecallEngine recallEngine = new HierarchicalRecallEngine(graphRepo);
+        AssociativeConsolidator consolidator = new AssociativeConsolidator(
+                "test-ns", countingRepo, timelineRepo, assocRepo, assocEngine, indexer, recallEngine::invalidate
+        );
+        SearchEngine searchEngine = new SearchEngine();
+        HybridRecallPipeline pipeline = new HybridRecallPipeline(
+                List.of(
+                        new AssociativeRetriever(assocEngine, countingRepo),
+                        new InMemoryLexicalRetriever(countingRepo, searchEngine)
+                ),
+                topics -> Map.of(),
+                new ContextPackSelector()
+        );
+        DefaultMemoryService service = new DefaultMemoryService(
+                countingRepo, graphRepo, indexer, new MemoryTimelineIndexer(timelineRepo),
+                new EventTemporalParser(ZoneId.of("Asia/Shanghai")), new TopicKeyResolver(),
+                new BenchmarkQuestionWriter(tempDir.resolve("bench.jsonl")), new SemanticEnricher(Optional.empty()),
+                Optional.empty(), searchEngine, recallEngine, assocEngine, consolidator, pipeline,
+                tempDir.resolve("keywords.idx"), true
+        );
+
+        // Seed 50 events directly into JSONL primary file
+        Instant base = Instant.parse("2026-12-20T09:00:00Z");
+        List<MemoryEvent> seeded = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            seeded.add(event("jsonl-ev-" + i, "巡检-" + i, EventType.OBSERVATION,
+                    "节点 " + i + " 完成常规巡检。", List.of("节点" + i), List.of(), "user",
+                    base.plusSeconds(i), base.plusSeconds(i)));
+        }
+        rawMemoryRepo.appendAll(seeded);
+        assocEngine.learn(seeded);
+        loadCalls.set(0);
+
+        // 1. P1-3: Rebuild 50 events must read primary file O(1) times (2 loads, NOT 52 / O(N^2))
+        service.rebuildAssociativeMemory();
+        assertTrue(loadCalls.get() <= 3,
+                "JSONL rebuild must read primary file O(1) times instead of O(N) per-event loads, actual=" + loadCalls.get());
+
+        // 2. P0-2: Concurrent deleteByPrefix() during JSONL rebuildAssociativeMemory() MUST NOT resurrect deleted event
+        String targetId = "jsonl-ev-25";
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        boolean deleted;
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<?> rebuildFuture = pool.submit(() -> {
+                ready.countDown();
+                start.await();
+                service.rebuildAssociativeMemory();
+                return null;
+            });
+            Future<Boolean> deleteFuture = pool.submit(() -> {
+                ready.countDown();
+                start.await();
+                return service.deleteByPrefix(targetId);
+            });
+            ready.await();
+            start.countDown();
+            rebuildFuture.get();
+            deleted = deleteFuture.get();
+        }
+        assertTrue(deleted, "deleteByPrefix must succeed");
+        assertEquals(49, service.list().size(), "49 active events must remain");
+        assertFalse(assocRepo.hasEngram(targetId),
+                "JSONL rebuild must NEVER resurrect associative postings for concurrently deleted event");
+        assertEquals(49L, assocRepo.countEngrams());
     }
 
     private record ServiceFixture(

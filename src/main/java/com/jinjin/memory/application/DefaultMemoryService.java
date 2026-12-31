@@ -203,54 +203,59 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
                 false
         );
 
-        Optional<MemoryEvent> previous = repository.findLatestByTopic(record.topicKey());
-        if (previous.isPresent() && isExactDuplicate(previous.get(), record)) {
-            return previous.get();
-        }
-
-        // Durable Source-of-Truth commit first; if primary persistence fails, propagate cleanly.
-        repository.append(record);
-
-        // Derived secondary indexes run with fault isolation so durable events are never lost
-        // and any partial indexing failure is tracked for idempotent repair / background backfill.
-        boolean timelineFailed = false;
-        boolean graphFailed = false;
-        boolean associativeFailed = false;
-
+        EventLockRegistry.maintenanceReadLock().lock();
         try {
-            timelineIndexer.index(record, previous);
-        } catch (IOException | RuntimeException e) {
-            timelineFailed = true;
-            LOGGER.log(Level.WARNING, "写入时间轴索引失败（已记录待补偿修复）, eventId=" + record.id(), e);
-        }
-
-        try {
-            indexer.index(record);
-            recallEngine.invalidate();
-        } catch (IOException | RuntimeException e) {
-            graphFailed = true;
-            LOGGER.log(Level.WARNING, "写入分层图索引失败（已记录待补偿修复）, eventId=" + record.id(), e);
-        }
-
-        if (associativeEnabled) {
-            try {
-                associativeMemory.learn(record);
-            } catch (IOException | RuntimeException e) {
-                associativeFailed = true;
-                LOGGER.log(Level.WARNING, "写入稀疏联想索引失败（已记录待补偿修复）, eventId=" + record.id(), e);
+            Optional<MemoryEvent> previous = repository.findLatestByTopic(record.topicKey());
+            if (previous.isPresent() && isExactDuplicate(previous.get(), record)) {
+                return previous.get();
             }
-        }
 
-        if (timelineFailed || graphFailed || associativeFailed) {
-            enqueuePendingRepair(new PendingIndexRepair(
-                    record.id(),
-                    previous.map(MemoryEvent::id).orElse(null),
-                    timelineFailed,
-                    graphFailed,
-                    associativeFailed
-            ));
+            // Durable Source-of-Truth commit first; if primary persistence fails, propagate cleanly.
+            repository.append(record);
+
+            // Derived secondary indexes run with fault isolation so durable events are never lost
+            // and any partial indexing failure is tracked for idempotent repair / background backfill.
+            boolean timelineFailed = false;
+            boolean graphFailed = false;
+            boolean associativeFailed = false;
+
+            try {
+                timelineIndexer.index(record, previous);
+            } catch (IOException | RuntimeException e) {
+                timelineFailed = true;
+                LOGGER.log(Level.WARNING, "写入时间轴索引失败（已记录待补偿修复）, eventId=" + record.id(), e);
+            }
+
+            try {
+                indexer.index(record);
+                recallEngine.invalidate();
+            } catch (IOException | RuntimeException e) {
+                graphFailed = true;
+                LOGGER.log(Level.WARNING, "写入分层图索引失败（已记录待补偿修复）, eventId=" + record.id(), e);
+            }
+
+            if (associativeEnabled) {
+                try {
+                    associativeMemory.learn(record);
+                } catch (IOException | RuntimeException e) {
+                    associativeFailed = true;
+                    LOGGER.log(Level.WARNING, "写入稀疏联想索引失败（已记录待补偿修复）, eventId=" + record.id(), e);
+                }
+            }
+
+            if (timelineFailed || graphFailed || associativeFailed) {
+                enqueuePendingRepair(new PendingIndexRepair(
+                        record.id(),
+                        previous.map(MemoryEvent::id).orElse(null),
+                        timelineFailed,
+                        graphFailed,
+                        associativeFailed
+                ));
+            }
+            return record;
+        } finally {
+            EventLockRegistry.maintenanceReadLock().unlock();
         }
-        return record;
     }
 
     private void enqueuePendingRepair(PendingIndexRepair task) {
@@ -554,35 +559,40 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
 
     @Override
     public int reindexGraph() throws IOException {
-        List<MemoryEvent> records = list();
-        int total = records.size();
-        System.out.printf("开始重建分层图，共 %d 条记忆...%n", total);
-        long started = System.currentTimeMillis();
+        EventLockRegistry.maintenanceWriteLock().lock();
+        try {
+            List<MemoryEvent> records = list();
+            int total = records.size();
+            System.out.printf("开始重建分层图，共 %d 条记忆...%n", total);
+            long started = System.currentTimeMillis();
 
-        indexer.rebuild(records, (done, all) -> {
-            if (done == all || done % 1000 == 0) {
-                System.out.printf("  建图进度 %d / %d%n", done, all);
-            }
-        });
-        recallEngine.invalidate();
+            indexer.rebuild(records, (done, all) -> {
+                if (done == all || done % 1000 == 0) {
+                    System.out.printf("  建图进度 %d / %d%n", done, all);
+                }
+            });
+            recallEngine.invalidate();
 
-        System.out.println("正在重建主题时间轴...");
-        int timelineRelations = timelineIndexer.rebuild(records);
+            System.out.println("正在重建主题时间轴...");
+            int timelineRelations = timelineIndexer.rebuild(records);
 
-        System.out.println("正在构建关键词倒排索引...");
-        keywordIndex = KeywordIndex.build(records);
-        keywordIndex.save(keywordIndexFile);
+            System.out.println("正在构建关键词倒排索引...");
+            keywordIndex = KeywordIndex.build(records);
+            keywordIndex.save(keywordIndexFile);
 
-        long elapsed = System.currentTimeMillis() - started;
-        System.out.printf(
-                "完成：节点 %d，边 %d，时间轴关系 %d，索引词条 %d，耗时 %.1fs%n",
-                graphRepository.loadNodes().size(),
-                graphRepository.loadLinks().size(),
-                timelineRelations,
-                keywordIndex.termCount(),
-                elapsed / 1000.0
-        );
-        return records.size();
+            long elapsed = System.currentTimeMillis() - started;
+            System.out.printf(
+                    "完成：节点 %d，边 %d，时间轴关系 %d，索引词条 %d，耗时 %.1fs%n",
+                    graphRepository.loadNodes().size(),
+                    graphRepository.loadLinks().size(),
+                    timelineRelations,
+                    keywordIndex.termCount(),
+                    elapsed / 1000.0
+            );
+            return records.size();
+        } finally {
+            EventLockRegistry.maintenanceWriteLock().unlock();
+        }
     }
 
     @Override
@@ -599,28 +609,33 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
 
     @Override
     public int rebuildAssociativeMemory() throws IOException {
-        List<MemoryEvent> records = list();
-        System.out.printf("开始重建联想记忆网络，共 %d 条记忆...%n", records.size());
-        long started = System.currentTimeMillis();
-        int learned = associativeMemory.rebuild(records, (done, all) -> {
-            if (done == all || done % 10_000 == 0) {
-                System.out.printf("  学习进度 %d / %d%n", done, all);
-            }
-        });
-        // Catch up any newly-added active events that arrived while rebuild was running
-        int caughtUp = 0;
-        for (MemoryEvent active : list()) {
-            synchronized (eventLock(active.id())) {
-                MemoryEvent fresh = loadActiveEvent(active.id());
-                if (fresh != null && !fresh.deleted()) {
-                    associativeMemory.learn(fresh);
+        EventLockRegistry.maintenanceWriteLock().lock();
+        try {
+            List<MemoryEvent> records = list();
+            Set<String> snapshotIds = records.stream()
+                    .map(MemoryEvent::id)
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            System.out.printf("开始重建联想记忆网络，共 %d 条记忆...%n", records.size());
+            long started = System.currentTimeMillis();
+            int learned = associativeMemory.rebuild(records, (done, all) -> {
+                if (done == all || done % 10_000 == 0) {
+                    System.out.printf("  学习进度 %d / %d%n", done, all);
+                }
+            });
+            // Single O(N) delta pass to catch up any cross-process events added while rebuild was running
+            int caughtUp = 0;
+            for (MemoryEvent active : list()) {
+                if (!snapshotIds.contains(active.id())) {
+                    associativeMemory.learn(active);
                     caughtUp++;
                 }
             }
+            System.out.printf("联想记忆网络完成，Engram %d（增量追平 %d），耗时 %.1fs%n",
+                    learned, caughtUp, (System.currentTimeMillis() - started) / 1000.0);
+            return learned;
+        } finally {
+            EventLockRegistry.maintenanceWriteLock().unlock();
         }
-        System.out.printf("联想记忆网络完成，Engram %d（增量追平检查 %d），耗时 %.1fs%n",
-                learned, caughtUp, (System.currentTimeMillis() - started) / 1000.0);
-        return learned;
     }
 
     @Override
@@ -684,18 +699,23 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
 
     @Override
     public boolean deleteByPrefix(String idPrefix) throws IOException {
-        Optional<MemoryEvent> target = findByPrefix(idPrefix);
-        if (target.isEmpty()) {
-            return false;
-        }
-        String eventId = target.get().id();
-        synchronized (eventLock(eventId)) {
-            pendingIndexRepairs.remove(eventId);
-            boolean deleted = repository.softDelete(eventId);
-            if (deleted) {
-                cleanupDerivedIndexesBestEffort(eventId);
+        EventLockRegistry.maintenanceReadLock().lock();
+        try {
+            Optional<MemoryEvent> target = findByPrefix(idPrefix);
+            if (target.isEmpty()) {
+                return false;
             }
-            return deleted;
+            String eventId = target.get().id();
+            synchronized (eventLock(eventId)) {
+                pendingIndexRepairs.remove(eventId);
+                boolean deleted = repository.softDelete(eventId);
+                if (deleted) {
+                    cleanupDerivedIndexesBestEffort(eventId);
+                }
+                return deleted;
+            }
+        } finally {
+            EventLockRegistry.maintenanceReadLock().unlock();
         }
     }
 

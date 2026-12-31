@@ -1,5 +1,7 @@
 package com.jinjin.memory.infrastructure.persistence.postgres;
 
+import com.jinjin.memory.domain.MemoryScope;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -27,6 +29,10 @@ public record PostgresConfig(
 
     private static final String CLASSPATH_CONFIG = "/application.properties";
     private static final Path LOCAL_OVERRIDE_FILE = Path.of("application-local.properties");
+
+    public MemoryScope scope() {
+        return new MemoryScope(namespace, userId, agentId);
+    }
 
     public static PostgresConfig fromEnvironment() {
         return resolve(loadFileProperties(), System.getenv());

@@ -25,7 +25,8 @@ public final class PostgresDataSourceFactory {
             "/db/V1__init_schema.sql",
             "/db/V2__associative_schema.sql",
             "/db/V3__derived_index_consistency.sql",
-            "/db/V4__graph_semantic_uniqueness.sql"
+            "/db/V4__graph_semantic_uniqueness.sql",
+            "/db/V5__expected_posting_count.sql"
     );
 
     private PostgresDataSourceFactory() {

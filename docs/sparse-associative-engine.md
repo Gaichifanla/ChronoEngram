@@ -100,15 +100,17 @@
 
 ### 6.1 写入一致性与故障恢复三大不变式
 
-主表 `memory_events` 是唯一持久真源，时间轴、分层图与稀疏联想均为可重建派生索引，全链路在单进程与多进程（独立后台巩固）下均遵循三条硬约束：
+主表 `memory_events` 是唯一持久真源，时间轴、分层图与稀疏联想均为可重建派生索引，统一按 `MemoryScope(namespace, userId, agentId)` 作用域隔离（单用户默认 `default/default` 保持原 `namespace` 兼容，多用户共用 `namespace` 时派生索引与水位线完全按 `scope.derivedNamespace()` 物理隔离），在单进程与多进程下均遵循三条硬约束：
 
-1. **跨实例原子幂等**：
-   - 稀疏联想在 PostgreSQL 侧通过 `assoc_indexed_events (namespace, event_id)` 唯一认领表配合 `INSERT ... ON CONFLICT DO NOTHING RETURNING` 在单事务内原子竞争索引权，并在同一事务内执行 `doc_freq = doc_freq + 1`、`co_count = co_count + 1` 与 `engram_count` 更新；认领状态与真实倒排完整性解耦（`hasEngram` 同时要求认领标记与真实 `assoc_engram_postings` 存在），若倒排受损但认领仍在，修复路径仅补建倒排而**不重复累加词频与统计量**。
+1. **跨实例原子幂等与部分损坏自愈**：
+   - 稀疏联想在 PostgreSQL 侧通过 `assoc_indexed_events (namespace, event_id, expected_posting_count)` 唯一认领表配合 `INSERT ... ON CONFLICT DO NOTHING RETURNING` 在单事务内原子竞争索引权，并在同一事务内执行 `doc_freq = doc_freq + 1`、`co_count = co_count + 1` 与 `engram_count` 更新；`hasEngram` 与后台巩固均校验真实倒排条数 `>= expected_posting_count`，无论全量还是部分倒排损坏（如 3 条删 1 条）都能自动补齐且**绝不重复累加词频与统计量**。
    - 时间轴按 `uq_memory_event_relations_edge (namespace, from_event_id, to_event_id, relation_type)` 唯一约束去重。
    - 分层图将节点与边合并至单事务提交，非 `TRACE` 语义节点（`SCHEMA`/`THEME`/`CONCEPT`）通过部分唯一索引 `uq_memory_graph_semantic_node` + `RETURNING id` 做跨进程规范 ID 映射，图边按 `uq_memory_graph_links_edge` 去重，并按事件期望 `DERIVED_FROM` 出边数精准检测并修复全部或部分出边损坏。
-   - 数据库迁移由 `chrono_schema_migrations` 版本表 + PostgreSQL Advisory Lock 管理（`V1`–`V4`），旧库升级时按顺序先清理重复关系与重复语义节点再建唯一约束，后续启动仅检查版本表不重复扫大表。
-2. **并发遗忘不可逆**：`deleteByPrefix` 在单机 `EventLockRegistry` 分段互斥锁内立即移除待补偿任务、执行主表软删并清理三类派生索引；跨进程场景下，PostgreSQL 所有派生索引增量写入、后台巩固以及**全量重建 `replaceAll()`** 都在事务内对 `memory_events` 执行 `SELECT ... FOR SHARE` 行锁校验，与 `softDelete` 的行级排他更新天然互斥，即使旧快照在全量重建或后台巩固中迟到也无法复活已删除事件。
-3. **派生索引全可重建**：内存待补偿队列仅为有界热重试缓冲（上限 `4096`）；即使 JVM 崩溃重启、全量重建期间有并发新增或任意派生索引发生完整/部分损坏，后台巩固器与追平逻辑均可直接从 `memory_events` 无损恢复全部三类派生索引；且分层图增量写入按需批量查询上层节点，不扫描全图。
+   - 数据库迁移由 `chrono_schema_migrations` 版本表 + PostgreSQL Advisory Lock 管理（`V1`–`V5`），旧库升级时按顺序先清理重复关系与重复语义节点再建唯一约束，后续启动仅检查版本表不重复扫大表。
+2. **并发遗忘不可逆与统计等价**：
+   - 单进程 / JSONL 层由 `EventLockRegistry` 提供按 `eventId` 分段锁与进程级维护读写锁（`maintenanceReadLock` / `maintenanceWriteLock`），`add` / `deleteByPrefix` 持读锁并发执行，`rebuildAssociativeMemory` / `reindexGraph` 持写锁串行化，彻底消除 JSONL 重建复活已删除事件。
+   - 跨进程 PostgreSQL 层所有派生索引增量写入、后台巩固以及**全量重建 `replaceAll()`** 都在事务内对当前 `MemoryScope` 下的 `memory_events` 执行 `SELECT ... FOR SHARE` 行锁校验；若重建期间有事件被软删，`replaceAll()` 在事务内直接从剩余有效倒排重新计算 `doc_freq`、`co_count`、`weight` 与 Hub 过滤，使最终索引与干净重建结果严格一致。
+3. **派生索引全可重建**：内存待补偿队列仅为有界热重试缓冲（上限 `4096`）；全量重建后的并发新增追平仅执行单次 $O(N)$ 差集扫描（避免逐条回查导致的 $O(N^2)$ 开销）；任意派生索引发生完整或部分损坏均可从 `memory_events` 无损恢复。
 
 ---
 

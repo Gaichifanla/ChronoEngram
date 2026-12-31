@@ -2,6 +2,7 @@ package com.jinjin.memory.infrastructure.persistence.postgres;
 
 import com.jinjin.memory.domain.EventRelationType;
 import com.jinjin.memory.domain.MemoryEventRelation;
+import com.jinjin.memory.domain.MemoryScope;
 import com.jinjin.memory.infrastructure.persistence.MemoryTimelineRepository;
 
 import javax.sql.DataSource;
@@ -25,14 +26,24 @@ public class PostgresMemoryTimelineRepository implements MemoryTimelineRepositor
 
     private final DataSource dataSource;
     private final String namespace;
+    private final String eventNamespace;
+    private final String userId;
+    private final String agentId;
 
     public PostgresMemoryTimelineRepository(DataSource dataSource, PostgresConfig config) {
-        this(dataSource, config.namespace());
+        this(dataSource, config.scope());
     }
 
     public PostgresMemoryTimelineRepository(DataSource dataSource, String namespace) {
+        this(dataSource, MemoryScope.ofNamespace(namespace));
+    }
+
+    public PostgresMemoryTimelineRepository(DataSource dataSource, MemoryScope scope) {
         this.dataSource = dataSource;
-        this.namespace = namespace;
+        this.namespace = scope.derivedNamespace();
+        this.eventNamespace = scope.namespace();
+        this.userId = scope.userId();
+        this.agentId = scope.agentId();
     }
 
     @Override
@@ -84,13 +95,15 @@ public class PostgresMemoryTimelineRepository implements MemoryTimelineRepositor
         String first = fromId.compareTo(toId) <= 0 ? fromId : toId;
         String second = fromId.compareTo(toId) <= 0 ? toId : fromId;
         String sql = "SELECT id, deleted FROM memory_events "
-                + "WHERE namespace = ? AND id IN (?, ?) "
+                + "WHERE namespace = ? AND user_id = ? AND agent_id = ? AND id IN (?, ?) "
                 + "ORDER BY id ASC FOR SHARE";
         int activeCount = 0;
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setString(1, namespace);
-            ps.setString(2, first);
-            ps.setString(3, second);
+            ps.setString(1, eventNamespace);
+            ps.setString(2, userId);
+            ps.setString(3, agentId);
+            ps.setString(4, first);
+            ps.setString(5, second);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     if (rs.getBoolean("deleted")) {

@@ -1,5 +1,6 @@
 package com.jinjin.memory.infrastructure.persistence.postgres;
 
+import com.jinjin.memory.domain.MemoryScope;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -105,6 +106,15 @@ class PostgresInfrastructureTest {
         int uqNodeIdx = indexOfContaining(v4Statements, "uq_memory_graph_semantic_node");
         assertTrue(deleteDupsIdx >= 0 && uqNodeIdx > deleteDupsIdx,
                 "V4 must merge duplicate semantic nodes before creating partial unique index");
+
+        String v5Sql = PostgresDataSourceFactory.loadSchemaSql("/db/V5__expected_posting_count.sql");
+        List<String> v5Statements = PostgresDataSourceFactory.splitSqlStatements(v5Sql);
+        assertTrue(v5Statements.stream().anyMatch(s -> s.contains("expected_posting_count")),
+                "V5 must add expected_posting_count column to assoc_indexed_events");
+
+        assertEquals("work", new MemoryScope("work", "default", "default").derivedNamespace());
+        assertEquals("work::u:alice::a:agent1",
+                new MemoryScope("work", "alice", "agent1").derivedNamespace());
     }
 
     private static int indexOfContaining(List<String> statements, String needle) {
@@ -142,8 +152,8 @@ class PostgresInfrastructureTest {
         String unfiltered = PostgresAssociativeMemoryRepository.buildRecursiveSpreadSql(false);
         String filtered = PostgresAssociativeMemoryRepository.buildRecursiveSpreadSql(true);
 
-        assertEquals(14, countPlaceholders(unfiltered), "Unfiltered recursive CTE SQL must bind exactly 14 parameters");
-        assertEquals(15, countPlaceholders(filtered), "Relation-filtered recursive CTE SQL must bind exactly 15 parameters");
+        assertEquals(17, countPlaceholders(unfiltered), "Unfiltered recursive CTE SQL must bind exactly 17 parameters");
+        assertEquals(18, countPlaceholders(filtered), "Relation-filtered recursive CTE SQL must bind exactly 18 parameters");
 
         assertTrue(unfiltered.startsWith("WITH RECURSIVE "));
         assertTrue(unfiltered.contains("params AS MATERIALIZED"));
@@ -154,6 +164,7 @@ class PostgresInfrastructureTest {
         assertTrue(unfiltered.contains("FROM assoc_engram_postings p2"));
         assertTrue(unfiltered.contains("ORDER BY p2.strength DESC, p2.created_at DESC"));
         assertTrue(unfiltered.contains("NOT ev.deleted"));
+        assertTrue(unfiltered.contains("ev.user_id = p.user_id AND ev.agent_id = p.agent_id"));
         assertFalse(unfiltered.contains("s.relation_kind = ANY(?)"));
         assertTrue(filtered.contains("s.relation_kind = ANY(?)"));
     }

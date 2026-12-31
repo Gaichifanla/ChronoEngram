@@ -15,6 +15,7 @@ services:
       - ./src/main/resources/db/V2__associative_schema.sql:/docker-entrypoint-initdb.d/02_associative_schema.sql:ro
       - ./src/main/resources/db/V3__derived_index_consistency.sql:/docker-entrypoint-initdb.d/03_derived_index_consistency.sql:ro
       - ./src/main/resources/db/V4__graph_semantic_uniqueness.sql:/docker-entrypoint-initdb.d/04_graph_semantic_uniqueness.sql:ro
+      - ./src/main/resources/db/V5__expected_posting_count.sql:/docker-entrypoint-initdb.d/05_expected_posting_count.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${CHRONO_PG_USER:-chrono} -d ${CHRONO_PG_DB:-chrono_engram}"]
       interval: 5s

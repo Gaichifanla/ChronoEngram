@@ -513,7 +513,7 @@ class PostgresFaultRecoveryIntegrationTest {
             try (Connection conn = ds.getConnection();
                  PreparedStatement ps = conn.prepareStatement(
                          "DELETE FROM assoc_engram_postings WHERE namespace = ? AND event_id = ?")) {
-                ps.setString(1, ns);
+                ps.setString(1, config.scope().derivedNamespace());
                 ps.setString(2, eventId);
                 assertEquals(originalPostings, ps.executeUpdate());
             }
@@ -600,7 +600,7 @@ class PostgresFaultRecoveryIntegrationTest {
 
             // Advance watermark cleanly
             AssociativeConsolidator consolidator = new AssociativeConsolidator(
-                    ns, memoryRepo, timelineRepo, assocRepo, assocEngine, indexerA, null
+                    config.scope().derivedNamespace(), memoryRepo, timelineRepo, assocRepo, assocEngine, indexerA, null
             );
             consolidator.consolidateMinor();
 
@@ -612,7 +612,7 @@ class PostgresFaultRecoveryIntegrationTest {
                                  + "  WHERE namespace = ? AND from_node_id = ? AND link_type = 'DERIVED_FROM' "
                                  + "  ORDER BY id ASC LIMIT 1"
                                  + ")")) {
-                ps.setString(1, ns);
+                ps.setString(1, config.scope().derivedNamespace());
                 ps.setString(2, eventId);
                 assertEquals(1, ps.executeUpdate());
             }
@@ -632,7 +632,7 @@ class PostgresFaultRecoveryIntegrationTest {
     void legacyDatabaseWithDuplicateEdgesAndSemanticNodesUpgradesCleanlyViaV3AndV4Migrations() throws Exception {
         PgEnv env = requirePostgres();
         String ns = "pg-mig-" + UUID.randomUUID().toString().substring(0, 8);
-        PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "mig", "mig", 4, false);
+        PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "default", "default", 4, false);
 
         try (HikariDataSource ds = PostgresDataSourceFactory.create(config)) {
             // Simulate a legacy V1 + V2 database (no chrono_schema_migrations, no V3/V4 unique indexes)
@@ -714,13 +714,202 @@ class PostgresFaultRecoveryIntegrationTest {
             assertTrue(assocRepo.hasEngram("mig-e1-" + ns),
                     "V3 migration must backfill assoc_indexed_events from existing V2 postings");
 
-            // Verify all 4 migration versions are recorded in chrono_schema_migrations
+            // Verify all 5 migration versions are recorded in chrono_schema_migrations
             try (Connection conn = ds.getConnection();
                  Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM chrono_schema_migrations")) {
                 assertTrue(rs.next());
-                assertEquals(4, rs.getInt(1), "All 4 migration versions (V1..V4) must be recorded");
+                assertEquals(5, rs.getInt(1), "All 5 migration versions (V1..V5) must be recorded");
             }
+        }
+    }
+
+    @Test
+    void multiUserSharedNamespaceRebuildIsolatesUserBAndCatchesUpUserA(@TempDir Path tempDir) throws Exception {
+        PgEnv env = requirePostgres();
+        String sharedNs = "work-" + UUID.randomUUID().toString().substring(0, 8);
+        PostgresConfig configA = new PostgresConfig(env.url(), env.user(), env.password(), sharedNs, "userA", "agent1", 8, true);
+        PostgresConfig configB = new PostgresConfig(env.url(), env.user(), env.password(), sharedNs, "userB", "agent1", 8, false);
+
+        try (HikariDataSource ds = PostgresDataSourceFactory.create(configA)) {
+            PostgresMemoryRepository repoA = new PostgresMemoryRepository(ds, configA);
+            PostgresAssociativeMemoryRepository assocRepoA = new PostgresAssociativeMemoryRepository(ds, configA);
+            AssociativeMemoryEngine assocEngineA = new AssociativeMemoryEngine(assocRepoA, new SparseUnitEncoder());
+            PostgresMemoryGraphRepository graphRepoA = new PostgresMemoryGraphRepository(ds, configA);
+            PostgresMemoryTimelineRepository timelineRepoA = new PostgresMemoryTimelineRepository(ds, configA);
+            AssociativeConsolidator consolidatorA = new AssociativeConsolidator(
+                    configA.scope().derivedNamespace(), repoA, timelineRepoA, assocRepoA, assocEngineA
+            );
+            HybridRecallPipeline pipelineA = new HybridRecallPipeline(
+                    List.of(new AssociativeRetriever(assocEngineA, repoA), new PgTrigramRetriever(repoA)),
+                    topics -> Map.of(),
+                    new ContextPackSelector()
+            );
+            DefaultMemoryService serviceA = new DefaultMemoryService(
+                    repoA, graphRepoA, new MemoryIndexer(graphRepoA), new MemoryTimelineIndexer(timelineRepoA),
+                    new EventTemporalParser(ZoneId.of("Asia/Shanghai")), new TopicKeyResolver(),
+                    new BenchmarkQuestionWriter(tempDir.resolve("bench-a.jsonl")), new SemanticEnricher(Optional.empty()),
+                    Optional.empty(), new SearchEngine(), new HierarchicalRecallEngine(graphRepoA),
+                    assocEngineA, consolidatorA, pipelineA, null, true
+            );
+
+            PostgresMemoryRepository repoB = new PostgresMemoryRepository(ds, configB);
+            PostgresAssociativeMemoryRepository assocRepoB = new PostgresAssociativeMemoryRepository(ds, configB);
+            AssociativeMemoryEngine assocEngineB = new AssociativeMemoryEngine(assocRepoB, new SparseUnitEncoder());
+
+            // Seed User A (A1) and User B (B1) in the EXACT SAME namespace "work"
+            MemoryEvent a1 = serviceA.add(new AddMemoryRequest(
+                    "用户A的星云数据库部署完成。", "星云部署", EventType.OBSERVATION, List.of("星云数据库"), "userA"
+            ));
+            Instant now = Instant.now();
+            MemoryEvent b1 = new MemoryEvent(
+                    "userB-ev-" + sharedNs, "北极星巡检", EventType.OBSERVATION, "北极星巡检",
+                    "用户B完成北极星集群巡检。", List.of(), List.of("北极星集群"),
+                    "", "", "", List.of(),
+                    TemporalRange.point(now, TemporalPrecision.EXACT, "", 0.9),
+                    now, "userB", 0.95, false
+            );
+            repoB.append(b1);
+            assocEngineB.learn(b1);
+
+            assertTrue(assocRepoA.hasEngram(a1.id()));
+            assertTrue(assocRepoB.hasEngram(b1.id()));
+
+            // User A executes full rebuildAssociativeMemory()
+            serviceA.rebuildAssociativeMemory();
+
+            // User A's index is intact AND User B's index in the same namespace MUST remain completely untouched!
+            assertTrue(assocRepoA.hasEngram(a1.id()), "User A's A1 must remain indexed after User A rebuild");
+            assertEquals(1L, assocRepoA.countEngrams());
+            assertTrue(assocRepoB.hasEngram(b1.id()), "User A's rebuild must NEVER wipe User B's associative index");
+            assertEquals(1L, assocRepoB.countEngrams());
+            assertFalse(assocRepoB.findPostingsByEventIds(List.of(b1.id())).isEmpty(),
+                    "User B's postings must remain intact after User A's rebuild");
+        }
+    }
+
+    @Test
+    void rebuildDuringConcurrentDeleteRecomputesExactSynapseCoCounts() throws Exception {
+        PgEnv env = requirePostgres();
+        String ns = "pg-syncount-" + UUID.randomUUID().toString().substring(0, 8);
+        PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "it-user", "it-agent", 8, true);
+
+        try (HikariDataSource ds = PostgresDataSourceFactory.create(config)) {
+            PostgresMemoryRepository memoryRepo = new PostgresMemoryRepository(ds, config);
+            PostgresAssociativeMemoryRepository assocRepo = new PostgresAssociativeMemoryRepository(ds, config);
+            AssociativeMemoryEngine assocEngine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
+
+            Instant now = Instant.now();
+            MemoryEvent e1 = new MemoryEvent(
+                    "syn-e1-" + ns, "网关压测", EventType.OBSERVATION, "网关压测1",
+                    "玄冰网关配合青龙缓存完成压测。", List.of(), List.of("玄冰网关", "青龙缓存"),
+                    "", "", "", List.of(),
+                    TemporalRange.point(now, TemporalPrecision.EXACT, "", 0.9),
+                    now, "pg-it", 0.95, false
+            );
+            MemoryEvent e2 = new MemoryEvent(
+                    "syn-e2-" + ns, "网关压测", EventType.OBSERVATION, "网关压测2",
+                    "玄冰网关配合青龙缓存再次复测。", List.of(), List.of("玄冰网关", "青龙缓存"),
+                    "", "", "", List.of(),
+                    TemporalRange.point(now.plusSeconds(10), TemporalPrecision.EXACT, "", 0.9),
+                    now.plusSeconds(10), "pg-it", 0.95, false
+            );
+            memoryRepo.appendAll(List.of(e1, e2));
+            assocEngine.learn(List.of(e1, e2));
+
+            // Take stale 2-event snapshot, then soft-delete e2 inside rebuild ProgressListener before replaceAll()
+            List<MemoryEvent> staleSnapshot = memoryRepo.load();
+            AtomicBoolean deletedOnce = new AtomicBoolean(false);
+            assocEngine.rebuild(staleSnapshot, (done, total) -> {
+                if (deletedOnce.compareAndSet(false, true)) {
+                    try {
+                        assertTrue(memoryRepo.softDelete(e2.id()));
+                    } catch (IOException ex) {
+                        throw new RuntimeException(ex);
+                    }
+                }
+            });
+
+            // Verify both unit doc_freq AND synapse co_count equal 1 (identical to a clean 1-event rebuild!)
+            assertEquals(1L, assocRepo.countEngrams());
+            List<MemoryUnit> units = assocRepo.loadAllUnits();
+            assertFalse(units.isEmpty());
+            for (MemoryUnit u : units) {
+                assertEquals(1L, u.occurrenceCount(), "Every remaining unit doc_freq must be 1, unit=" + u.label());
+            }
+            List<Synapse> synapses = assocRepo.loadAllSynapses();
+            assertFalse(synapses.isEmpty(), "Remaining event must still have local CO_OCCUR synapses");
+            for (Synapse s : synapses) {
+                assertEquals(1L, s.coActivationCount(),
+                        "Every remaining synapse co_count must be recomputed to 1 (never stale 2)");
+            }
+        }
+    }
+
+    @Test
+    void partialPostingDamageHealsAutomaticallyWithoutDoubleCounting() throws Exception {
+        PgEnv env = requirePostgres();
+        String ns = "pg-partial-post-" + UUID.randomUUID().toString().substring(0, 8);
+        PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "it-user", "it-agent", 8, true);
+
+        try (HikariDataSource ds = PostgresDataSourceFactory.create(config)) {
+            PostgresMemoryRepository memoryRepo = new PostgresMemoryRepository(ds, config);
+            PostgresMemoryTimelineRepository timelineRepo = new PostgresMemoryTimelineRepository(ds, config);
+            PostgresAssociativeMemoryRepository assocRepo = new PostgresAssociativeMemoryRepository(ds, config);
+            AssociativeMemoryEngine assocEngine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
+            AssociativeConsolidator consolidator = new AssociativeConsolidator(
+                    config.scope().derivedNamespace(), memoryRepo, timelineRepo, assocRepo, assocEngine
+            );
+
+            Instant now = Instant.now();
+            String eventId = "partial-post-" + ns;
+            MemoryEvent e1 = new MemoryEvent(
+                    eventId, "部分倒排测试", EventType.OBSERVATION, "部分倒排测试",
+                    "白虎引擎连接朱雀集群与青龙网关。", List.of(), List.of("白虎引擎", "朱雀集群", "青龙网关"),
+                    "", "", "", List.of(),
+                    TemporalRange.point(now, TemporalPrecision.EXACT, "", 0.9),
+                    now, "pg-it", 0.95, false
+            );
+            memoryRepo.append(e1);
+            assocEngine.learn(e1);
+            consolidator.consolidateMinor();
+
+            int initialPostings = assocRepo.findPostingsByEventIds(List.of(eventId))
+                    .getOrDefault(eventId, List.of()).size();
+            assertTrue(initialPostings >= 3, "Expected at least 3 postings initially, got " + initialPostings);
+
+            // Delete ONLY 1 posting row (leaving initialPostings - 1 rows intact)
+            try (Connection conn = ds.getConnection();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "DELETE FROM assoc_engram_postings WHERE ctid = ("
+                                 + "  SELECT ctid FROM assoc_engram_postings "
+                                 + "  WHERE namespace = ? AND event_id = ? LIMIT 1"
+                                 + ")")) {
+                ps.setString(1, config.scope().derivedNamespace());
+                ps.setString(2, eventId);
+                assertEquals(1, ps.executeUpdate());
+            }
+
+            // Partial damage MUST be detected by hasEngram() and findClaimedEventsMissingPostings()
+            assertFalse(assocRepo.hasEngram(eventId),
+                    "hasEngram must return false when actual posting count < expected_posting_count");
+            assertEquals(List.of(eventId), assocRepo.findClaimedEventsMissingPostings(10));
+
+            // Minor + Smart Major consolidation must restore ALL postings without double-counting
+            var report = consolidator.consolidateMinor();
+            assertEquals(1, report.backfilledEvents());
+            consolidator.consolidateSmart(true);
+
+            int restoredPostings = assocRepo.findPostingsByEventIds(List.of(eventId))
+                    .getOrDefault(eventId, List.of()).size();
+            assertEquals(initialPostings, restoredPostings,
+                    "Partial posting damage must heal back to exact initial posting count");
+            assertTrue(assocRepo.hasEngram(eventId));
+            assertEquals(1L, assocRepo.countEngrams());
+            List<MemoryUnit> units = assocRepo.findUnitsByNormalizedLabels(List.of("白虎引擎"));
+            assertEquals(1, units.size());
+            assertEquals(1L, units.getFirst().occurrenceCount(),
+                    "Healing partial posting damage must NOT double-increment unit doc_freq");
         }
     }
 

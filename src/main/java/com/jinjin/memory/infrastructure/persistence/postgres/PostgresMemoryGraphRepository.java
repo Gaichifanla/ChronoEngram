@@ -4,6 +4,7 @@ import com.jinjin.memory.domain.MemoryLayer;
 import com.jinjin.memory.domain.MemoryLink;
 import com.jinjin.memory.domain.MemoryLinkType;
 import com.jinjin.memory.domain.MemoryNode;
+import com.jinjin.memory.domain.MemoryScope;
 import com.jinjin.memory.infrastructure.persistence.MemoryGraphRepository;
 
 import javax.sql.DataSource;
@@ -69,14 +70,24 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
 
     private final DataSource dataSource;
     private final String namespace;
+    private final String eventNamespace;
+    private final String userId;
+    private final String agentId;
 
     public PostgresMemoryGraphRepository(DataSource dataSource, PostgresConfig config) {
-        this(dataSource, config.namespace());
+        this(dataSource, config.scope());
     }
 
     public PostgresMemoryGraphRepository(DataSource dataSource, String namespace) {
+        this(dataSource, MemoryScope.ofNamespace(namespace));
+    }
+
+    public PostgresMemoryGraphRepository(DataSource dataSource, MemoryScope scope) {
         this.dataSource = dataSource;
-        this.namespace = namespace;
+        this.namespace = scope.derivedNamespace();
+        this.eventNamespace = scope.namespace();
+        this.userId = scope.userId();
+        this.agentId = scope.agentId();
     }
 
     @Override
@@ -283,12 +294,14 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
     private Set<String> lockActiveEventIdsForShare(Connection connection, Set<String> eventIds) throws SQLException {
         List<String> sorted = eventIds.stream().sorted().toList();
         String sql = "SELECT id, deleted FROM memory_events "
-                + "WHERE namespace = ? AND id = ANY(?) "
+                + "WHERE namespace = ? AND user_id = ? AND agent_id = ? AND id = ANY(?) "
                 + "ORDER BY id ASC FOR SHARE";
         Set<String> active = new LinkedHashSet<>();
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setString(1, namespace);
-            ps.setArray(2, PostgresJdbc.toVarcharArray(connection, sorted));
+            ps.setString(1, eventNamespace);
+            ps.setString(2, userId);
+            ps.setString(3, agentId);
+            ps.setArray(4, PostgresJdbc.toVarcharArray(connection, sorted));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     if (!rs.getBoolean("deleted")) {
@@ -379,15 +392,15 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
         int safeLimit = Math.max(1, limit);
         String sql = "SELECT e.id "
                 + "FROM memory_events e "
-                + "WHERE e.namespace = ? AND NOT e.deleted "
+                + "WHERE e.namespace = ? AND e.user_id = ? AND e.agent_id = ? AND NOT e.deleted "
                 + "  AND ("
                 + "    NOT EXISTS ("
                 + "      SELECT 1 FROM memory_graph_nodes n "
-                + "      WHERE n.namespace = e.namespace AND n.layer = 'TRACE' AND n.id = e.id"
+                + "      WHERE n.namespace = ? AND n.layer = 'TRACE' AND n.id = e.id"
                 + "    ) "
                 + "    OR ("
                 + "      SELECT COUNT(*) FROM memory_graph_links l "
-                + "      WHERE l.namespace = e.namespace AND l.from_node_id = e.id AND l.link_type = 'DERIVED_FROM'"
+                + "      WHERE l.namespace = ? AND l.from_node_id = e.id AND l.link_type = 'DERIVED_FROM'"
                 + "    ) < GREATEST(1, "
                 + "      (SELECT COUNT(DISTINCT btrim(x)) FROM unnest(e.entities) AS x WHERE btrim(x) <> '') "
                 + "      + CASE WHEN e.concept_label <> '' AND NOT (e.concept_label = ANY(e.entities)) THEN 1 ELSE 0 END"
@@ -397,8 +410,12 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
         List<String> suspects = new ArrayList<>();
         try (Connection connection = dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setString(1, namespace);
-            ps.setInt(2, safeLimit);
+            ps.setString(1, eventNamespace);
+            ps.setString(2, userId);
+            ps.setString(3, agentId);
+            ps.setString(4, namespace);
+            ps.setString(5, namespace);
+            ps.setInt(6, safeLimit);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     suspects.add(rs.getString("id"));
