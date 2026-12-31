@@ -21,6 +21,7 @@ public class HelpCommandExecutor implements CommandExecutor {
               reindex                      清空并重建分层图 + 关键词倒排索引
               reindex-keywords             仅重建关键词倒排索引
               relearn                      从现有记忆重建稀疏联想网络
+              consolidate [--major]        执行 LSM 风格稀疏联想巩固（默认增量 Minor；--major 全量合并压缩）
               embed [数量] [--force]       批量补向量（需 semantic-service）
               stats                        查看记忆/图/索引/侧车状态
               benchmark-life               运行人生记忆标准题评测

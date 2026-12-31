@@ -2,7 +2,9 @@ package com.jinjin.memory.application;
 
 import com.jinjin.memory.api.MemoryEngine;
 import com.jinjin.memory.domain.MemoryEvent;
+import com.jinjin.memory.infrastructure.associative.AssociativeConsolidator;
 import com.jinjin.memory.infrastructure.associative.AssociativeMemoryEngine;
+import com.jinjin.memory.infrastructure.associative.ConsolidationScheduler;
 import com.jinjin.memory.infrastructure.associative.SparseUnitEncoder;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.BenchmarkQuestionWriter;
@@ -43,27 +45,33 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
 /**
  * Embedded runtime bootstrap for ChronoEngram core services.
  * Wires lossless storage backend, database-native sparse associative index as primary recall channel,
- * and core services without any CLI/MCP coupling.
+ * and LSM-style associative consolidation across PostgreSQL and JSONL backends.
  */
 public final class MemoryRuntime implements AutoCloseable {
     private static final Logger LOGGER = Logger.getLogger(MemoryRuntime.class.getName());
 
     private final DefaultMemoryService memoryService;
+    private final AssociativeConsolidator defaultConsolidator;
+    private final ConsolidationScheduler embeddedScheduler;
     private final HikariDataSource postgresDataSource;
     private final PostgresConfig pgConfig;
     private final Path dataDir;
     private final boolean associativeEnabled;
     private final boolean vectorEnabled;
-    private final Map<String, MemoryEngine> enginesByNamespace = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, MemoryEngine> enginesByNamespace = new ConcurrentHashMap<>();
+    private final Map<String, AssociativeConsolidator> consolidatorsByNamespace = new ConcurrentHashMap<>();
 
     private MemoryRuntime(
             DefaultMemoryService memoryService,
+            AssociativeConsolidator defaultConsolidator,
+            ConsolidationScheduler embeddedScheduler,
             HikariDataSource postgresDataSource,
             PostgresConfig pgConfig,
             Path dataDir,
@@ -71,14 +79,16 @@ public final class MemoryRuntime implements AutoCloseable {
             boolean vectorEnabled
     ) {
         this.memoryService = memoryService;
+        this.defaultConsolidator = defaultConsolidator;
+        this.embeddedScheduler = embeddedScheduler;
         this.postgresDataSource = postgresDataSource;
         this.pgConfig = pgConfig;
         this.dataDir = dataDir;
         this.associativeEnabled = associativeEnabled;
         this.vectorEnabled = vectorEnabled;
-        if (pgConfig != null) {
-            this.enginesByNamespace.put(pgConfig.namespace(), memoryService);
-        }
+        String defaultNs = pgConfig != null ? pgConfig.namespace() : "local";
+        this.enginesByNamespace.put(defaultNs, memoryService);
+        this.consolidatorsByNamespace.put(defaultNs, defaultConsolidator);
     }
 
     public static MemoryRuntime createDefault() throws IOException {
@@ -92,6 +102,7 @@ public final class MemoryRuntime implements AutoCloseable {
         MemoryTimelineRepository timelineRepository;
         AssociativeMemoryRepository associativeRepository;
         AssociativeMemoryEngine associativeMemory;
+        AssociativeConsolidator consolidator;
         List<CandidateRetriever> retrievers = new ArrayList<>();
         TopicTimelineLoader timelineLoader;
         HikariDataSource dataSource = null;
@@ -110,6 +121,9 @@ public final class MemoryRuntime implements AutoCloseable {
             timelineRepository = new PostgresMemoryTimelineRepository(dataSource, pgConfig);
             associativeRepository = new PostgresAssociativeMemoryRepository(dataSource, pgConfig);
             associativeMemory = new AssociativeMemoryEngine(associativeRepository, new SparseUnitEncoder());
+            consolidator = new AssociativeConsolidator(
+                    pgConfig.namespace(), pgRepo, timelineRepository, associativeRepository, associativeMemory
+            );
 
             if (associativeEnabled) {
                 retrievers.add(new AssociativeRetriever(associativeMemory, pgRepo));
@@ -136,6 +150,9 @@ public final class MemoryRuntime implements AutoCloseable {
             timelineRepository = new JsonlMemoryTimelineRepository(dataDir.resolve("timeline"));
             associativeRepository = new JsonlAssociativeMemoryRepository(dataDir.resolve("associative"));
             associativeMemory = new AssociativeMemoryEngine(associativeRepository, new SparseUnitEncoder());
+            consolidator = new AssociativeConsolidator(
+                    "local", repository, timelineRepository, associativeRepository, associativeMemory
+            );
 
             if (associativeEnabled) {
                 retrievers.add(new AssociativeRetriever(associativeMemory, repository));
@@ -182,15 +199,41 @@ public final class MemoryRuntime implements AutoCloseable {
                 searchEngine,
                 recallEngine,
                 associativeMemory,
+                consolidator,
                 recallPipeline,
                 postgresMode ? null : dataDir.resolve("keyword-index.jsonl"),
                 associativeEnabled
         );
-        return new MemoryRuntime(service, dataSource, pgConfig, dataDir, associativeEnabled, vectorEnabled);
+
+        MemoryRuntime runtime = new MemoryRuntime(
+                service, consolidator, null, dataSource, pgConfig, dataDir, associativeEnabled, vectorEnabled
+        );
+        if (associativeEnabled && PostgresConfig.isConsolidationEmbedded()) {
+            ConsolidationScheduler scheduler = new ConsolidationScheduler(
+                    () -> {
+                        List<AssociativeConsolidator> list = new ArrayList<>();
+                        for (String ns : runtime.listNamespaces().keySet()) {
+                            list.add(runtime.consolidatorForNamespace(ns));
+                        }
+                        return list.isEmpty() ? List.of(runtime.consolidator()) : list;
+                    },
+                    PostgresConfig.consolidationIntervalSeconds() * 1000L,
+                    PostgresConfig.consolidationMajorEvery()
+            );
+            scheduler.start();
+            return new MemoryRuntime(
+                    service, consolidator, scheduler, dataSource, pgConfig, dataDir, associativeEnabled, vectorEnabled
+            );
+        }
+        return runtime;
     }
 
     public MemoryEngine engine() {
         return memoryService;
+    }
+
+    public AssociativeConsolidator consolidator() {
+        return defaultConsolidator;
     }
 
     /**
@@ -205,6 +248,24 @@ public final class MemoryRuntime implements AutoCloseable {
         if (cached != null) {
             return cached;
         }
+        initScopedNamespace(ns);
+        return enginesByNamespace.get(ns);
+    }
+
+    public AssociativeConsolidator consolidatorForNamespace(String namespace) throws IOException {
+        if (postgresDataSource == null || pgConfig == null || namespace == null || namespace.isBlank()) {
+            return defaultConsolidator;
+        }
+        String ns = namespace.trim();
+        AssociativeConsolidator cached = consolidatorsByNamespace.get(ns);
+        if (cached != null) {
+            return cached;
+        }
+        initScopedNamespace(ns);
+        return consolidatorsByNamespace.get(ns);
+    }
+
+    private void initScopedNamespace(String ns) throws IOException {
         PostgresConfig scoped = new PostgresConfig(
                 pgConfig.jdbcUrl(), pgConfig.username(), pgConfig.password(),
                 ns, pgConfig.userId(), pgConfig.agentId(), pgConfig.maxPoolSize(), false
@@ -214,6 +275,9 @@ public final class MemoryRuntime implements AutoCloseable {
         MemoryTimelineRepository timelineRepo = new PostgresMemoryTimelineRepository(postgresDataSource, scoped);
         AssociativeMemoryRepository assocRepo = new PostgresAssociativeMemoryRepository(postgresDataSource, scoped);
         AssociativeMemoryEngine assocEngine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
+        AssociativeConsolidator scopedConsolidator = new AssociativeConsolidator(
+                ns, pgRepo, timelineRepo, assocRepo, assocEngine
+        );
 
         List<CandidateRetriever> retrievers = new ArrayList<>();
         if (associativeEnabled) {
@@ -246,12 +310,13 @@ public final class MemoryRuntime implements AutoCloseable {
                 new SearchEngine(),
                 new HierarchicalRecallEngine(graphRepo),
                 assocEngine,
+                scopedConsolidator,
                 new HybridRecallPipeline(retrievers, timelineLoader, new ContextPackSelector()),
                 null,
                 associativeEnabled
         );
-        enginesByNamespace.put(ns, scopedService);
-        return scopedService;
+        enginesByNamespace.putIfAbsent(ns, scopedService);
+        consolidatorsByNamespace.putIfAbsent(ns, scopedConsolidator);
     }
 
     public Map<String, Long> listNamespaces() throws IOException {
@@ -279,6 +344,9 @@ public final class MemoryRuntime implements AutoCloseable {
 
     @Override
     public void close() {
+        if (embeddedScheduler != null) {
+            embeddedScheduler.close();
+        }
         if (postgresDataSource != null && !postgresDataSource.isClosed()) {
             postgresDataSource.close();
         }

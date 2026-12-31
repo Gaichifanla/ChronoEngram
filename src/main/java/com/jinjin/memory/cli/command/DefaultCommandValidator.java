@@ -15,7 +15,7 @@ public class DefaultCommandValidator implements CommandValidator {
             case SEED_LIFE -> validateLifeSeed(command);
             case EMBED -> validateEmbed(command);
             case UNKNOWN -> ValidationResult.invalid("未知命令，输入 help 查看可用命令。");
-            case LIST, SEED_LIFE_STORY, REINDEX, REINDEX_KEYWORDS, REBUILD_ASSOCIATIVE, STATS,
+            case LIST, SEED_LIFE_STORY, REINDEX, REINDEX_KEYWORDS, REBUILD_ASSOCIATIVE, CONSOLIDATE, STATS,
                     BENCHMARK_LIFE, HELP, EXIT -> ValidationResult.ok();
         };
     }

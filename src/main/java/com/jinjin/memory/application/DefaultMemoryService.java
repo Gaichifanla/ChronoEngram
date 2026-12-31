@@ -71,6 +71,7 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     private final SearchEngine searchEngine;
     private final HierarchicalRecallEngine recallEngine;
     private final AssociativeMemoryEngine associativeMemory;
+    private final com.jinjin.memory.infrastructure.associative.AssociativeConsolidator associativeConsolidator;
     private final HybridRecallPipeline recallPipeline;
     private final Path keywordIndexFile;
     private final boolean associativeEnabled;
@@ -96,6 +97,29 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
             Path keywordIndexFile,
             boolean associativeEnabled
     ) throws IOException {
+        this(repository, graphRepository, indexer, timelineIndexer, temporalParser, topicKeyResolver,
+                benchmarkQuestionWriter, enricher, semanticClient, searchEngine, recallEngine,
+                associativeMemory, null, recallPipeline, keywordIndexFile, associativeEnabled);
+    }
+
+    public DefaultMemoryService(
+            MemoryRepository repository,
+            MemoryGraphRepository graphRepository,
+            MemoryIndexer indexer,
+            MemoryTimelineIndexer timelineIndexer,
+            EventTemporalParser temporalParser,
+            TopicKeyResolver topicKeyResolver,
+            BenchmarkQuestionWriter benchmarkQuestionWriter,
+            SemanticEnricher enricher,
+            Optional<SemanticServiceClient> semanticClient,
+            SearchEngine searchEngine,
+            HierarchicalRecallEngine recallEngine,
+            AssociativeMemoryEngine associativeMemory,
+            com.jinjin.memory.infrastructure.associative.AssociativeConsolidator associativeConsolidator,
+            HybridRecallPipeline recallPipeline,
+            Path keywordIndexFile,
+            boolean associativeEnabled
+    ) throws IOException {
         this.repository = repository;
         this.graphRepository = graphRepository;
         this.indexer = indexer;
@@ -108,6 +132,7 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         this.searchEngine = searchEngine;
         this.recallEngine = recallEngine;
         this.associativeMemory = associativeMemory;
+        this.associativeConsolidator = associativeConsolidator;
         this.recallPipeline = recallPipeline;
         this.keywordIndexFile = keywordIndexFile;
         this.associativeEnabled = associativeEnabled;
@@ -309,6 +334,14 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         });
         System.out.printf("联想记忆网络完成，Engram %d，耗时 %.1fs%n", learned, (System.currentTimeMillis() - started) / 1000.0);
         return learned;
+    }
+
+    @Override
+    public com.jinjin.memory.domain.ConsolidationReport consolidateAssociativeMemory(boolean major) throws IOException {
+        if (associativeConsolidator == null) {
+            throw new IllegalStateException("稀疏联想巩固器未初始化。");
+        }
+        return associativeConsolidator.consolidate(major);
     }
 
     @Override

@@ -33,6 +33,7 @@ public class DefaultCommandParser implements CommandParser {
             case "reindex" -> CommandType.REINDEX;
             case "reindex-keywords" -> CommandType.REINDEX_KEYWORDS;
             case "relearn", "rebuild-associative" -> CommandType.REBUILD_ASSOCIATIVE;
+            case "consolidate", "compact" -> CommandType.CONSOLIDATE;
             case "embed" -> CommandType.EMBED;
             case "stats" -> CommandType.STATS;
             case "benchmark-life" -> CommandType.BENCHMARK_LIFE;

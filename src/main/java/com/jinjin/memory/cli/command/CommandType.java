@@ -15,6 +15,7 @@ public enum CommandType {
     REINDEX,
     REINDEX_KEYWORDS,
     REBUILD_ASSOCIATIVE,
+    CONSOLIDATE,
     EMBED,
     STATS,
     BENCHMARK_LIFE,

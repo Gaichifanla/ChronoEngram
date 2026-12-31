@@ -90,6 +90,31 @@ public record PostgresConfig(
         return "true".equalsIgnoreCase(raw);
     }
 
+    public static boolean isConsolidationEmbedded() {
+        return isConsolidationEmbedded(loadFileProperties(), System.getenv());
+    }
+
+    public static boolean isConsolidationEmbedded(Map<String, String> fileProps, Map<String, String> env) {
+        String raw = lookup(env, "CHRONO_CONSOLIDATION_EMBEDDED", fileProps, "chrono.consolidation.embedded", "false");
+        return "true".equalsIgnoreCase(raw);
+    }
+
+    public static long consolidationIntervalSeconds() {
+        return consolidationIntervalSeconds(loadFileProperties(), System.getenv());
+    }
+
+    public static long consolidationIntervalSeconds(Map<String, String> fileProps, Map<String, String> env) {
+        return parseInt(lookup(env, "CHRONO_CONSOLIDATION_INTERVAL_SEC", fileProps, "chrono.consolidation.interval-sec", "30"), 30);
+    }
+
+    public static int consolidationMajorEvery() {
+        return consolidationMajorEvery(loadFileProperties(), System.getenv());
+    }
+
+    public static int consolidationMajorEvery(Map<String, String> fileProps, Map<String, String> env) {
+        return parseInt(lookup(env, "CHRONO_CONSOLIDATION_MAJOR_EVERY", fileProps, "chrono.consolidation.major-every", "20"), 20);
+    }
+
     static Map<String, String> loadFileProperties() {
         Map<String, String> merged = new LinkedHashMap<>();
         loadClasspath(merged);

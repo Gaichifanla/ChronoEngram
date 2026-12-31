@@ -12,6 +12,7 @@ import com.jinjin.memory.cli.command.ParsedCommand;
 import com.jinjin.memory.cli.command.ValidationResult;
 import com.jinjin.memory.cli.command.executor.AddMemoryCommandExecutor;
 import com.jinjin.memory.cli.command.executor.BenchmarkLifeCommandExecutor;
+import com.jinjin.memory.cli.command.executor.ConsolidateCommandExecutor;
 import com.jinjin.memory.cli.command.executor.DeleteMemoryCommandExecutor;
 import com.jinjin.memory.cli.command.executor.EmbedCommandExecutor;
 import com.jinjin.memory.cli.command.executor.HelpCommandExecutor;
@@ -83,6 +84,7 @@ public class Main {
                 new ReindexGraphCommandExecutor(commandService),
                 new ReindexKeywordsCommandExecutor(commandService),
                 new RebuildAssociativeCommandExecutor(commandService),
+                new ConsolidateCommandExecutor(commandService),
                 new EmbedCommandExecutor(commandService),
                 new StatsCommandExecutor(queryService),
                 new BenchmarkLifeCommandExecutor(queryService),

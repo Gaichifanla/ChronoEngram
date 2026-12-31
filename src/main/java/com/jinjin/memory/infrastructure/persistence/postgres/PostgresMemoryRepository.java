@@ -251,6 +251,52 @@ public class PostgresMemoryRepository implements MemoryRepository {
     }
 
     @Override
+    public List<MemoryEvent> findLearnedAfter(Instant watermark, int limit) throws IOException {
+        String sql = watermark == null
+                ? "SELECT " + SELECT_COLUMNS
+                        + " FROM memory_events WHERE namespace = ? AND user_id = ? AND agent_id = ?"
+                        + " AND NOT deleted ORDER BY learned_at ASC LIMIT ?"
+                : "SELECT " + SELECT_COLUMNS
+                        + " FROM memory_events WHERE namespace = ? AND user_id = ? AND agent_id = ?"
+                        + " AND NOT deleted AND learned_at > ? ORDER BY learned_at ASC LIMIT ?";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setString(2, userId);
+            ps.setString(3, agentId);
+            if (watermark == null) {
+                ps.setInt(4, Math.max(1, limit));
+            } else {
+                ps.setTimestamp(4, Timestamp.from(watermark));
+                ps.setInt(5, Math.max(1, limit));
+            }
+            return readEvents(ps);
+        } catch (SQLException e) {
+            throw new IOException("按水位线增量查询 memory_events 失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public List<MemoryEvent> findByTopicKeys(java.util.Collection<String> topicKeys) throws IOException {
+        if (topicKeys == null || topicKeys.isEmpty()) {
+            return List.of();
+        }
+        String sql = "SELECT " + SELECT_COLUMNS
+                + " FROM memory_events WHERE namespace = ? AND user_id = ? AND agent_id = ?"
+                + " AND NOT deleted AND topic_key = ANY(?) ORDER BY occurred_start ASC, learned_at ASC";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setString(2, userId);
+            ps.setString(3, agentId);
+            ps.setArray(4, connection.createArrayOf("text", topicKeys.toArray(String[]::new)));
+            return readEvents(ps);
+        } catch (SQLException e) {
+            throw new IOException("按主题批量查询 memory_events 失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
     public boolean softDelete(String id) throws IOException {
         String sql = "UPDATE memory_events SET deleted = TRUE WHERE id = ? AND namespace = ? AND user_id = ? AND agent_id = ? AND NOT deleted";
         try (Connection connection = dataSource.getConnection();

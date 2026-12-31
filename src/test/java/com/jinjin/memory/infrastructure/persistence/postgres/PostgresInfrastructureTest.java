@@ -92,6 +92,7 @@ class PostgresInfrastructureTest {
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS assoc_units")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS assoc_synapses")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS assoc_engram_postings")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS assoc_compaction_state")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("idx_assoc_synapses_spread")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("idx_assoc_postings_lookup")));
 
@@ -100,5 +101,8 @@ class PostgresInfrastructureTest {
         assertFalse(PostgresConfig.isAssociativeEnabled(Map.of(), Map.of("CHRONO_ASSOCIATIVE_ENABLED", "false"), true));
         assertFalse(PostgresConfig.isVectorEnabled(Map.of(), Map.of()));
         assertTrue(PostgresConfig.isVectorEnabled(Map.of(), Map.of("CHRONO_VECTOR_ENABLED", "true")));
+        assertFalse(PostgresConfig.isConsolidationEmbedded(Map.of(), Map.of()));
+        assertEquals(30L, PostgresConfig.consolidationIntervalSeconds(Map.of(), Map.of()));
+        assertEquals(20, PostgresConfig.consolidationMajorEvery(Map.of(), Map.of()));
     }
 }

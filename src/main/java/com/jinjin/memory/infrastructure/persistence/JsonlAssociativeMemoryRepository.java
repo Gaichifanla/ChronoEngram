@@ -35,6 +35,7 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
     private final Path synapsesFile;
     private final Path postingsFile;
     private final Path legacyEngramsFile;
+    private final Path compactionStateFile;
 
     private boolean loaded;
     private final Map<String, MemoryUnit> unitsById = new LinkedHashMap<>();
@@ -49,6 +50,7 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
         this.synapsesFile = directory.resolve("synapses.jsonl");
         this.postingsFile = directory.resolve("postings.jsonl");
         this.legacyEngramsFile = directory.resolve("engrams.jsonl");
+        this.compactionStateFile = directory.resolve("compaction-state.json");
     }
 
     @Override
@@ -327,6 +329,153 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
         if (!touched.isEmpty()) {
             appendLines(unitsFile, touched.stream().map(this::toJson).toList());
         }
+    }
+
+    @Override
+    public synchronized com.jinjin.memory.domain.CompactionState loadCompactionState() throws IOException {
+        if (!Files.exists(compactionStateFile)) {
+            return com.jinjin.memory.domain.CompactionState.empty();
+        }
+        String json = Files.readString(compactionStateFile, StandardCharsets.UTF_8).trim();
+        if (json.isBlank()) {
+            return com.jinjin.memory.domain.CompactionState.empty();
+        }
+        String watermark = Json.readString(json, "lastProcessedLearnedAt");
+        String lastCompacted = Json.readString(json, "lastCompactedAt");
+        String lastMajor = Json.readString(json, "lastMajorAt");
+        long runs = Json.readLong(json, "runsCount", 0L);
+        return new com.jinjin.memory.domain.CompactionState(
+                watermark.isBlank() ? null : Instant.parse(watermark),
+                lastCompacted.isBlank() ? null : Instant.parse(lastCompacted),
+                lastMajor.isBlank() ? null : Instant.parse(lastMajor),
+                runs
+        );
+    }
+
+    @Override
+    public synchronized void saveCompactionState(com.jinjin.memory.domain.CompactionState state) throws IOException {
+        ensureParent(compactionStateFile);
+        String json = "{"
+                + "\"lastProcessedLearnedAt\":\"" + (state.lastProcessedLearnedAt() == null ? "" : state.lastProcessedLearnedAt()) + "\","
+                + "\"lastCompactedAt\":\"" + (state.lastCompactedAt() == null ? Instant.now() : state.lastCompactedAt()) + "\","
+                + "\"lastMajorAt\":\"" + (state.lastMajorAt() == null ? "" : state.lastMajorAt()) + "\","
+                + "\"runsCount\":" + state.runsCount()
+                + "}";
+        Files.writeString(compactionStateFile, json + System.lineSeparator(), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+    }
+
+    @Override
+    public synchronized List<MemoryUnit> loadAllUnits() throws IOException {
+        ensureLoaded();
+        return List.copyOf(unitsById.values());
+    }
+
+    @Override
+    public synchronized List<Synapse> loadAllSynapses() throws IOException {
+        ensureLoaded();
+        return List.copyOf(synapsesByKey.values());
+    }
+
+    @Override
+    public synchronized Map<String, List<EngramPosting>> findPostingsByEventIds(Collection<String> eventIds) throws IOException {
+        ensureLoaded();
+        if (eventIds == null || eventIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, List<EngramPosting>> result = new LinkedHashMap<>();
+        for (String eventId : eventIds) {
+            Set<String> uIds = unitIdsByEvent.get(eventId);
+            if (uIds == null || uIds.isEmpty()) {
+                continue;
+            }
+            List<EngramPosting> list = new ArrayList<>(uIds.size());
+            for (String uid : uIds) {
+                Map<String, EngramPosting> byEvent = postingsByUnit.get(uid);
+                if (byEvent != null) {
+                    EngramPosting posting = byEvent.get(eventId);
+                    if (posting != null) {
+                        list.add(posting);
+                    }
+                }
+            }
+            list.sort(Comparator.comparingDouble(EngramPosting::strength).reversed());
+            if (!list.isEmpty()) {
+                result.put(eventId, list);
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public synchronized int pruneDeletedEventPostings(Set<String> activeEventIds) throws IOException {
+        ensureLoaded();
+        if (activeEventIds == null) {
+            return 0;
+        }
+        List<String> orphans = new ArrayList<>();
+        for (String eventId : unitIdsByEvent.keySet()) {
+            if (!activeEventIds.contains(eventId)) {
+                orphans.add(eventId);
+            }
+        }
+        int removedPostings = 0;
+        for (String orphan : orphans) {
+            Set<String> uIds = unitIdsByEvent.get(orphan);
+            removedPostings += uIds == null ? 0 : uIds.size();
+            removeEventPostingsInMemory(orphan);
+        }
+        return removedPostings;
+    }
+
+    @Override
+    public synchronized int pruneHubAndWeakSynapses(Set<String> hubUnitIds, double minWeight, int maxOutgoingPerUnit) throws IOException {
+        ensureLoaded();
+        Set<String> hubs = hubUnitIds == null ? Set.of() : hubUnitIds;
+        int before = synapsesByKey.size();
+
+        List<Synapse> kept = new ArrayList<>();
+        Map<String, List<Synapse>> grouped = new HashMap<>();
+        for (Synapse synapse : synapsesByKey.values()) {
+            if (hubs.contains(synapse.fromUnitId()) || hubs.contains(synapse.toUnitId())) {
+                continue;
+            }
+            if (minWeight > 0.0 && synapse.weight() < minWeight) {
+                continue;
+            }
+            grouped.computeIfAbsent(synapse.fromUnitId() + "|" + synapse.relationKind(), ignored -> new ArrayList<>())
+                    .add(synapse);
+        }
+        for (List<Synapse> edges : grouped.values()) {
+            edges.sort(Comparator.comparingDouble(Synapse::weight).reversed()
+                    .thenComparing(Comparator.comparingLong(Synapse::coActivationCount).reversed()));
+            int cap = maxOutgoingPerUnit > 0 ? Math.min(edges.size(), maxOutgoingPerUnit) : edges.size();
+            for (int i = 0; i < cap; i++) {
+                kept.add(edges.get(i));
+            }
+        }
+
+        synapsesByKey.clear();
+        outgoingByFrom.clear();
+        for (Synapse synapse : kept) {
+            putSynapseInMemory(synapse);
+        }
+        return Math.max(0, before - synapsesByKey.size());
+    }
+
+    @Override
+    public synchronized boolean compactStorage() throws IOException {
+        ensureLoaded();
+        writeLines(unitsFile, unitsById.values().stream().map(this::toJson).toList());
+        writeLines(synapsesFile, synapsesByKey.values().stream().map(this::toJson).toList());
+        List<String> postingLines = new ArrayList<>();
+        for (Map<String, EngramPosting> byEvent : postingsByUnit.values()) {
+            for (EngramPosting posting : byEvent.values()) {
+                postingLines.add(toJson(posting));
+            }
+        }
+        writeLines(postingsFile, postingLines);
+        return true;
     }
 
     private void ensureLoaded() throws IOException {

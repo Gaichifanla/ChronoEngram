@@ -366,6 +366,202 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
         }
     }
 
+    @Override
+    public com.jinjin.memory.domain.CompactionState loadCompactionState() throws IOException {
+        String sql = "SELECT last_processed_learned_at, last_compacted_at, last_major_at, runs_count "
+                + "FROM assoc_compaction_state WHERE namespace = ?";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return com.jinjin.memory.domain.CompactionState.empty();
+                }
+                Timestamp watermark = rs.getTimestamp("last_processed_learned_at");
+                Timestamp lastCompacted = rs.getTimestamp("last_compacted_at");
+                Timestamp lastMajor = rs.getTimestamp("last_major_at");
+                return new com.jinjin.memory.domain.CompactionState(
+                        watermark == null ? null : watermark.toInstant(),
+                        lastCompacted == null ? null : lastCompacted.toInstant(),
+                        lastMajor == null ? null : lastMajor.toInstant(),
+                        rs.getLong("runs_count")
+                );
+            }
+        } catch (SQLException e) {
+            throw new IOException("读取 assoc_compaction_state 失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void saveCompactionState(com.jinjin.memory.domain.CompactionState state) throws IOException {
+        String sql = "INSERT INTO assoc_compaction_state "
+                + "(namespace, last_processed_learned_at, last_compacted_at, last_major_at, runs_count) "
+                + "VALUES (?, ?, ?, ?, ?) "
+                + "ON CONFLICT (namespace) DO UPDATE SET "
+                + "  last_processed_learned_at = EXCLUDED.last_processed_learned_at, "
+                + "  last_compacted_at = EXCLUDED.last_compacted_at, "
+                + "  last_major_at = EXCLUDED.last_major_at, "
+                + "  runs_count = EXCLUDED.runs_count";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setTimestamp(2, state.lastProcessedLearnedAt() == null ? null : Timestamp.from(state.lastProcessedLearnedAt()));
+            ps.setTimestamp(3, Timestamp.from(state.lastCompactedAt() == null ? Instant.now() : state.lastCompactedAt()));
+            ps.setTimestamp(4, state.lastMajorAt() == null ? null : Timestamp.from(state.lastMajorAt()));
+            ps.setLong(5, state.runsCount());
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IOException("保存 assoc_compaction_state 失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public List<MemoryUnit> loadAllUnits() throws IOException {
+        String sql = "SELECT id, unit_type, label, doc_freq, activation_count, stability, created_at, last_activated_at "
+                + "FROM assoc_units WHERE namespace = ?";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            return readUnits(ps);
+        } catch (SQLException e) {
+            throw new IOException("加载全部 assoc_units 失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public List<Synapse> loadAllSynapses() throws IOException {
+        String sql = "SELECT from_unit_id, to_unit_id, relation_kind, weight, co_count, last_strengthened_at "
+                + "FROM assoc_synapses WHERE namespace = ?";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            return readSynapses(ps);
+        } catch (SQLException e) {
+            throw new IOException("加载全部 assoc_synapses 失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public Map<String, List<EngramPosting>> findPostingsByEventIds(Collection<String> eventIds) throws IOException {
+        if (eventIds == null || eventIds.isEmpty()) {
+            return Map.of();
+        }
+        String sql = "SELECT unit_id, event_id, strength, engram_norm "
+                + "FROM assoc_engram_postings "
+                + "WHERE namespace = ? AND event_id = ANY(?) "
+                + "ORDER BY event_id, strength DESC";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setArray(2, connection.createArrayOf("varchar", eventIds.toArray(String[]::new)));
+            Map<String, List<EngramPosting>> byEvent = new LinkedHashMap<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    EngramPosting posting = new EngramPosting(
+                            rs.getString("unit_id"),
+                            rs.getString("event_id"),
+                            rs.getDouble("strength"),
+                            rs.getDouble("engram_norm")
+                    );
+                    byEvent.computeIfAbsent(posting.eventId(), ignored -> new ArrayList<>()).add(posting);
+                }
+            }
+            return byEvent;
+        } catch (SQLException e) {
+            throw new IOException("按事件 ID 查询 assoc_engram_postings 失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public int pruneDeletedEventPostings(Set<String> activeEventIds) throws IOException {
+        String sql = "DELETE FROM assoc_engram_postings p "
+                + "WHERE p.namespace = ? AND NOT EXISTS ("
+                + "  SELECT 1 FROM memory_events e "
+                + "  WHERE e.id = p.event_id AND e.namespace = p.namespace AND NOT e.deleted"
+                + ")";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            return ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IOException("清理已删除事件的 assoc_engram_postings 失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public int pruneHubAndWeakSynapses(Set<String> hubUnitIds, double minWeight, int maxOutgoingPerUnit) throws IOException {
+        int removed = 0;
+        try (Connection connection = dataSource.getConnection()) {
+            boolean previousAutoCommit = connection.getAutoCommit();
+            connection.setAutoCommit(false);
+            try {
+                if (hubUnitIds != null && !hubUnitIds.isEmpty()) {
+                    String hubSql = "DELETE FROM assoc_synapses "
+                            + "WHERE namespace = ? AND (from_unit_id = ANY(?) OR to_unit_id = ANY(?))";
+                    try (PreparedStatement ps = connection.prepareStatement(hubSql)) {
+                        Array hubs = connection.createArrayOf("varchar", hubUnitIds.toArray(String[]::new));
+                        ps.setString(1, namespace);
+                        ps.setArray(2, hubs);
+                        ps.setArray(3, hubs);
+                        removed += ps.executeUpdate();
+                    }
+                }
+                if (minWeight > 0.0) {
+                    String weakSql = "DELETE FROM assoc_synapses WHERE namespace = ? AND weight < ?";
+                    try (PreparedStatement ps = connection.prepareStatement(weakSql)) {
+                        ps.setString(1, namespace);
+                        ps.setDouble(2, minWeight);
+                        removed += ps.executeUpdate();
+                    }
+                }
+                if (maxOutgoingPerUnit > 0) {
+                    String capSql = "WITH ranked AS ("
+                            + "  SELECT from_unit_id, to_unit_id, relation_kind, "
+                            + "         ROW_NUMBER() OVER (PARTITION BY from_unit_id, relation_kind ORDER BY weight DESC, co_count DESC) AS rn "
+                            + "  FROM assoc_synapses WHERE namespace = ?"
+                            + ") "
+                            + "DELETE FROM assoc_synapses s USING ranked r "
+                            + "WHERE s.namespace = ? AND s.from_unit_id = r.from_unit_id "
+                            + "  AND s.to_unit_id = r.to_unit_id AND s.relation_kind = r.relation_kind "
+                            + "  AND r.rn > ?";
+                    try (PreparedStatement ps = connection.prepareStatement(capSql)) {
+                        ps.setString(1, namespace);
+                        ps.setString(2, namespace);
+                        ps.setInt(3, maxOutgoingPerUnit);
+                        removed += ps.executeUpdate();
+                    }
+                }
+                connection.commit();
+            } catch (SQLException e) {
+                connection.rollback();
+                throw e;
+            } finally {
+                connection.setAutoCommit(previousAutoCommit);
+            }
+        } catch (SQLException e) {
+            throw new IOException("修剪 Hub/弱突触失败: " + e.getMessage(), e);
+        }
+        return removed;
+    }
+
+    @Override
+    public boolean compactStorage() throws IOException {
+        String sql = "UPDATE assoc_units u "
+                + "SET degree = COALESCE(("
+                + "  SELECT COUNT(*) FROM assoc_synapses s "
+                + "  WHERE s.namespace = u.namespace AND s.from_unit_id = u.id"
+                + "), 0) "
+                + "WHERE u.namespace = ?";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.executeUpdate();
+            return true;
+        } catch (SQLException e) {
+            throw new IOException("更新 assoc_units 出度统计失败: " + e.getMessage(), e);
+        }
+    }
+
     private void upsertUnits(Connection connection, List<MemoryUnit> units) throws SQLException {
         if (units == null || units.isEmpty()) {
             return;

@@ -1,6 +1,7 @@
 package com.jinjin.memory.infrastructure.persistence;
 
 import com.jinjin.memory.domain.AssociativeMemoryStats;
+import com.jinjin.memory.domain.CompactionState;
 import com.jinjin.memory.domain.MemoryUnit;
 import com.jinjin.memory.domain.Synapse;
 
@@ -13,7 +14,8 @@ import java.util.Set;
 
 /**
  * Database-native storage SPI for the sparse associative memory index.
- * Supports O(1) incremental writes, top-M directed synapse traversal, and inverted Unit -> Event posting aggregation.
+ * Supports O(1) incremental writes, top-M directed synapse traversal, inverted Unit -> Event posting aggregation,
+ * and LSM-style background consolidation / compaction operations.
  */
 public interface AssociativeMemoryRepository {
 
@@ -62,4 +64,22 @@ public interface AssociativeMemoryRepository {
     ) throws IOException;
 
     void touchActivatedUnits(Collection<String> unitIds, Instant activatedAt) throws IOException;
+
+    // --- LSM-style background consolidation & compaction hooks ---
+
+    CompactionState loadCompactionState() throws IOException;
+
+    void saveCompactionState(CompactionState state) throws IOException;
+
+    List<MemoryUnit> loadAllUnits() throws IOException;
+
+    List<Synapse> loadAllSynapses() throws IOException;
+
+    Map<String, List<EngramPosting>> findPostingsByEventIds(Collection<String> eventIds) throws IOException;
+
+    int pruneDeletedEventPostings(Set<String> activeEventIds) throws IOException;
+
+    int pruneHubAndWeakSynapses(Set<String> hubUnitIds, double minWeight, int maxOutgoingPerUnit) throws IOException;
+
+    boolean compactStorage() throws IOException;
 }

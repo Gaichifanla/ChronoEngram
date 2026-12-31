@@ -61,6 +61,29 @@ public interface MemoryRepository {
                 .toList();
     }
 
+    default List<MemoryEvent> findLearnedAfter(java.time.Instant watermark, int limit) throws IOException {
+        int safeLimit = Math.max(1, limit);
+        return load().stream()
+                .filter(record -> !record.deleted())
+                .filter(record -> watermark == null || record.learnedAt().isAfter(watermark))
+                .sorted(Comparator.comparing(MemoryEvent::learnedAt))
+                .limit(safeLimit)
+                .toList();
+    }
+
+    default List<MemoryEvent> findByTopicKeys(Collection<String> topicKeys) throws IOException {
+        if (topicKeys == null || topicKeys.isEmpty()) {
+            return List.of();
+        }
+        Set<String> wanted = new LinkedHashSet<>(topicKeys);
+        return load().stream()
+                .filter(record -> !record.deleted())
+                .filter(record -> wanted.contains(record.topicKey()))
+                .sorted(Comparator.comparing((MemoryEvent e) -> e.occurredTime().start())
+                        .thenComparing(MemoryEvent::learnedAt))
+                .toList();
+    }
+
     default boolean softDelete(String id) throws IOException {
         List<MemoryEvent> all = load();
         boolean found = all.stream().anyMatch(record -> record.id().equals(id) && !record.deleted());

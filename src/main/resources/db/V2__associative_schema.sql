@@ -58,3 +58,12 @@ CREATE INDEX IF NOT EXISTS idx_assoc_postings_lookup
 
 CREATE INDEX IF NOT EXISTS idx_assoc_postings_event
     ON assoc_engram_postings (namespace, event_id);
+
+-- 4. LSM-style background consolidation watermark and compaction state
+CREATE TABLE IF NOT EXISTS assoc_compaction_state (
+    namespace                 VARCHAR(128) PRIMARY KEY,
+    last_processed_learned_at TIMESTAMPTZ,
+    last_compacted_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    last_major_at             TIMESTAMPTZ,
+    runs_count                BIGINT       NOT NULL DEFAULT 0
+);
