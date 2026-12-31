@@ -10,12 +10,13 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
  * Database-native storage SPI for the sparse associative memory index.
  * Supports O(1) incremental writes, top-M directed synapse traversal, inverted Unit -> Event posting aggregation,
- * and LSM-style background consolidation / compaction operations.
+ * optional single-pass database-side recursive spreading, and LSM-style background consolidation / compaction operations.
  */
 public interface AssociativeMemoryRepository {
 
@@ -48,6 +49,27 @@ public interface AssociativeMemoryRepository {
             Map<String, Double> unitActivations,
             int limit
     ) throws IOException;
+
+    /**
+     * Optional fast-path: executes multi-hop directed spreading + hub suppression + top-K competitive inhibition
+     * + inverted posting aggregation in a single database round-trip (e.g. PostgreSQL WITH RECURSIVE CTE)
+     * or zero-copy in-memory pass. Returns {@link Optional#empty()} to fall back to step-by-step spreading.
+     */
+    default Optional<List<ScoredEventId>> spreadAndScoreBySeeds(
+            Map<String, Double> seedActivations,
+            long totalDocs,
+            int maxHops,
+            Set<String> relationKinds,
+            double minSynapseWeight,
+            int limitPerUnit,
+            int activeUnitLimit,
+            double selfDecay,
+            double spreadFactor,
+            double minPropagation,
+            int resultLimit
+    ) throws IOException {
+        return Optional.empty();
+    }
 
     void upsertIncremental(
             List<MemoryUnit> units,

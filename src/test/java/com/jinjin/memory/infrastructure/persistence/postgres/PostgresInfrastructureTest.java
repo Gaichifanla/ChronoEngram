@@ -105,4 +105,28 @@ class PostgresInfrastructureTest {
         assertEquals(30L, PostgresConfig.consolidationIntervalSeconds(Map.of(), Map.of()));
         assertEquals(20, PostgresConfig.consolidationMajorEvery(Map.of(), Map.of()));
     }
+
+    @Test
+    void recursiveSpreadSqlStructureAndParameterCountsAreValid() {
+        String unfiltered = PostgresAssociativeMemoryRepository.buildRecursiveSpreadSql(false);
+        String filtered = PostgresAssociativeMemoryRepository.buildRecursiveSpreadSql(true);
+
+        assertEquals(13, countPlaceholders(unfiltered), "Unfiltered recursive CTE SQL must bind exactly 13 parameters");
+        assertEquals(14, countPlaceholders(filtered), "Relation-filtered recursive CTE SQL must bind exactly 14 parameters");
+
+        assertTrue(unfiltered.startsWith("WITH RECURSIVE "));
+        assertTrue(unfiltered.contains("params AS MATERIALIZED"));
+        assertTrue(unfiltered.contains("CROSS JOIN LATERAL"));
+        assertTrue(unfiltered.contains("e.to_unit_id <> sp.prev_unit_id"));
+        assertTrue(unfiltered.contains("src_u.unit_type <> 'SCHEMA'"));
+        assertTrue(unfiltered.contains("sp.hop < p.max_hops"));
+        assertTrue(unfiltered.contains("assoc_engram_postings po"));
+        assertTrue(unfiltered.contains("NOT ev.deleted"));
+        assertFalse(unfiltered.contains("s.relation_kind = ANY(?)"));
+        assertTrue(filtered.contains("s.relation_kind = ANY(?)"));
+    }
+
+    private static long countPlaceholders(String sql) {
+        return sql.chars().filter(ch -> ch == '?').count();
+    }
 }

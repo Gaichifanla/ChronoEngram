@@ -32,8 +32,8 @@ import java.util.stream.Collectors;
  */
 public class AssociativeMemoryEngine {
     public enum RecallMode {
-        FAST(2, 0.08, 10, 36, 0.72, 0.72),
-        DEEP(3, 0.03, 20, 64, 0.76, 0.75);
+        FAST(2, 0.08, 10, 36, 0.72, 0.72, 0.015, 0.03),
+        DEEP(3, 0.03, 20, 64, 0.76, 0.75, 0.004, 0.012);
 
         final int hops;
         final double minSynapseWeight;
@@ -41,14 +41,27 @@ public class AssociativeMemoryEngine {
         final int activeUnitLimit;
         final double selfDecay;
         final double spreadFactor;
+        final double minPropagation;
+        final double minRecallScore;
 
-        RecallMode(int hops, double minSynapseWeight, int limitPerUnit, int activeUnitLimit, double selfDecay, double spreadFactor) {
+        RecallMode(
+                int hops,
+                double minSynapseWeight,
+                int limitPerUnit,
+                int activeUnitLimit,
+                double selfDecay,
+                double spreadFactor,
+                double minPropagation,
+                double minRecallScore
+        ) {
             this.hops = hops;
             this.minSynapseWeight = minSynapseWeight;
             this.limitPerUnit = limitPerUnit;
             this.activeUnitLimit = activeUnitLimit;
             this.selfDecay = selfDecay;
             this.spreadFactor = spreadFactor;
+            this.minPropagation = minPropagation;
+            this.minRecallScore = minRecallScore;
         }
     }
 
@@ -64,8 +77,7 @@ public class AssociativeMemoryEngine {
 
     private static final long HUB_MIN_DOC_FREQ = 20L;
     private static final double HUB_MAX_CORPUS_RATIO = 0.12;
-    private static final double MIN_PROPAGATION_CONTRIBUTION = 0.015;
-    private static final double MIN_RECALL_SCORE = 0.03;
+    private static final int REBUILD_MAX_OUTGOING_PER_UNIT = 64;
 
     private final AssociativeMemoryRepository repository;
     private final SparseUnitEncoder encoder;
@@ -268,7 +280,7 @@ public class AssociativeMemoryEngine {
             }
         }
 
-        List<Synapse> synapses = new ArrayList<>(coCounts.size());
+        Map<String, List<Synapse>> outgoingByFrom = new HashMap<>();
         for (Map.Entry<String, Long> entry : coCounts.entrySet()) {
             String[] parts = entry.getKey().split("->", 2);
             MemoryUnit from = unitsById.get(parts[0]);
@@ -278,7 +290,22 @@ public class AssociativeMemoryEngine {
             }
             long coCount = entry.getValue();
             double weight = directedWeight(coCount, from.occurrenceCount(), to.occurrenceCount(), totalDocs);
-            synapses.add(new Synapse(from.id(), to.id(), Synapse.RELATION_CO_OCCUR, weight, coCount, now));
+            if (weight < 0.025) {
+                continue;
+            }
+            outgoingByFrom.computeIfAbsent(from.id(), ignored -> new ArrayList<>())
+                    .add(new Synapse(from.id(), to.id(), Synapse.RELATION_CO_OCCUR, weight, coCount, now));
+        }
+
+        List<Synapse> synapses = new ArrayList<>();
+        for (List<Synapse> edges : outgoingByFrom.values()) {
+            if (edges.size() > REBUILD_MAX_OUTGOING_PER_UNIT) {
+                edges.sort(Comparator.comparingDouble(Synapse::weight).reversed()
+                        .thenComparing(Comparator.comparingLong(Synapse::coActivationCount).reversed()));
+                synapses.addAll(edges.subList(0, REBUILD_MAX_OUTGOING_PER_UNIT));
+            } else {
+                synapses.addAll(edges);
+            }
         }
 
         repository.replaceAll(List.copyOf(unitsById.values()), synapses, postings);
@@ -389,19 +416,38 @@ public class AssociativeMemoryEngine {
             return List.of();
         }
 
-        // Controlled multi-hop directed spreading via indexed top-M adjacency lookup
-        for (int round = 0; round < effectiveMode.hops; round++) {
-            activations = spreadOneHop(activations, knownUnitsById, totalDocs, effectiveMode, relationKinds);
-            if (activations.isEmpty()) {
-                break;
-            }
-        }
-        if (activations.isEmpty()) {
-            return List.of();
-        }
+        // Fast-path: single database round-trip (PostgreSQL WITH RECURSIVE CTE + inverted postings)
+        int fetchLimit = Math.max(limit * 2, 16);
+        java.util.Optional<List<ScoredEventId>> fastPath = repository.spreadAndScoreBySeeds(
+                activations,
+                totalDocs,
+                effectiveMode.hops,
+                relationKinds,
+                effectiveMode.minSynapseWeight,
+                effectiveMode.limitPerUnit,
+                effectiveMode.activeUnitLimit,
+                effectiveMode.selfDecay,
+                effectiveMode.spreadFactor,
+                effectiveMode.minPropagation,
+                fetchLimit
+        );
 
-        // Inverted posting aggregation (never scans all engrams!)
-        List<ScoredEventId> scoredEvents = repository.scoreEngramsByUnits(activations, Math.max(limit * 2, 16));
+        List<ScoredEventId> scoredEvents;
+        if (fastPath.isPresent()) {
+            scoredEvents = fastPath.get();
+        } else {
+            // Fallback: iterative hop-by-hop spreading + inverted posting aggregation
+            for (int round = 0; round < effectiveMode.hops; round++) {
+                activations = spreadOneHop(activations, knownUnitsById, totalDocs, effectiveMode, relationKinds);
+                if (activations.isEmpty()) {
+                    break;
+                }
+            }
+            if (activations.isEmpty()) {
+                return List.of();
+            }
+            scoredEvents = repository.scoreEngramsByUnits(activations, fetchLimit);
+        }
         if (scoredEvents.isEmpty()) {
             return List.of();
         }
@@ -422,7 +468,7 @@ public class AssociativeMemoryEngine {
         List<String> distinctSeeds = seedLabels.stream().distinct().limit(4).toList();
         List<AssociativeCandidate> results = new ArrayList<>();
         for (ScoredEventId hit : scoredEvents) {
-            if (hit.score() < MIN_RECALL_SCORE) {
+            if (hit.score() < effectiveMode.minRecallScore) {
                 continue;
             }
             List<MemoryUnit> matchedUnits = hit.matchedUnitIds().stream()
@@ -554,7 +600,7 @@ public class AssociativeMemoryEngine {
                     * synapse.weight()
                     * mode.spreadFactor
                     * idfRarity(target.occurrenceCount(), totalDocs);
-            if (contribution >= MIN_PROPAGATION_CONTRIBUTION) {
+            if (contribution >= mode.minPropagation) {
                 next.merge(target.id(), contribution, Double::sum);
             }
         }
@@ -596,11 +642,11 @@ public class AssociativeMemoryEngine {
 
     /**
      * Directed conditional-probability * IDF weight:
-     * w(A -> B) = (coCount / (docFreq(A) + 1.5)) * (0.4 + 0.6 * normalizedIdf(B))
+     * w(A -> B) = (coCount / (docFreq(A) + 0.8)) * (0.4 + 0.6 * normalizedIdf(B))
      * High when B specifically follows A; automatically tiny when A is a generic high-frequency term.
      */
     static double directedWeight(long coCount, long fromDocFreq, long toDocFreq, long totalDocs) {
-        double condProb = (double) coCount / (Math.max(1L, fromDocFreq) + 1.5);
+        double condProb = (double) coCount / (Math.max(1L, fromDocFreq) + 0.8);
         double idfB = idfRarity(toDocFreq, totalDocs);
         double raw = condProb * (0.40 + 0.60 * idfB);
         return Math.max(0.02, Math.min(0.99, raw));

@@ -42,6 +42,7 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
     private final Map<String, MemoryUnit> unitsByNormalizedLabel = new LinkedHashMap<>();
     private final Map<String, Synapse> synapsesByKey = new LinkedHashMap<>();
     private final Map<String, Map<String, Synapse>> outgoingByFrom = new HashMap<>();
+    private final Map<String, List<Synapse>> sortedOutgoingCache = new HashMap<>();
     private final Map<String, Map<String, EngramPosting>> postingsByUnit = new HashMap<>();
     private final Map<String, Set<String>> unitIdsByEvent = new HashMap<>();
 
@@ -102,26 +103,34 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
 
         record ScoredUnit(MemoryUnit unit, double score) {
         }
-        List<ScoredUnit> matches = new ArrayList<>();
-        for (Map.Entry<String, MemoryUnit> entry : unitsByNormalizedLabel.entrySet()) {
-            String normLabel = entry.getKey();
-            if (normLabel.length() < 2) {
-                continue;
+        Map<String, ScoredUnit> matchedById = new LinkedHashMap<>();
+        // 1. O(1) exact HashMap lookup for extracted query terms (avoids scanning tens of thousands of units)
+        for (String term : termSet) {
+            MemoryUnit exact = unitsByNormalizedLabel.get(term);
+            if (exact != null) {
+                matchedById.put(exact.id(), new ScoredUnit(exact, 2.0 + Math.min(0.5, term.length() * 0.05)));
             }
-            MemoryUnit unit = entry.getValue();
-            if (termSet.contains(normLabel)) {
-                matches.add(new ScoredUnit(unit, 2.0 + Math.min(0.5, normLabel.length() * 0.05)));
-            } else if (!cue.isBlank() && cue.contains(normLabel)) {
-                matches.add(new ScoredUnit(unit, 1.5 + Math.min(0.5, normLabel.length() * 0.05)));
-            } else if (!cue.isBlank()) {
-                double sim = bigramJaccard(cue, normLabel);
-                if (sim >= 0.30) {
-                    matches.add(new ScoredUnit(unit, sim));
+        }
+        // 2. Only fall back to linear substring / fuzzy bigram scan when exact term lookup found no seeds
+        if (matchedById.isEmpty() && !cue.isBlank()) {
+            for (Map.Entry<String, MemoryUnit> entry : unitsByNormalizedLabel.entrySet()) {
+                String normLabel = entry.getKey();
+                if (normLabel.length() < 2) {
+                    continue;
+                }
+                MemoryUnit unit = entry.getValue();
+                if (cue.contains(normLabel)) {
+                    matchedById.put(unit.id(), new ScoredUnit(unit, 1.5 + Math.min(0.5, normLabel.length() * 0.05)));
+                } else {
+                    double sim = bigramJaccard(cue, normLabel);
+                    if (sim >= 0.30) {
+                        matchedById.put(unit.id(), new ScoredUnit(unit, sim));
+                    }
                 }
             }
         }
 
-        return matches.stream()
+        return matchedById.values().stream()
                 .sorted(Comparator.comparingDouble(ScoredUnit::score).reversed())
                 .limit(Math.max(1, limit))
                 .map(ScoredUnit::unit)
@@ -181,18 +190,40 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
         boolean filterRelations = relationKinds != null && !relationKinds.isEmpty();
         List<Synapse> results = new ArrayList<>();
         for (String fromId : fromUnitIds) {
-            Map<String, Synapse> outgoing = outgoingByFrom.get(fromId);
-            if (outgoing == null || outgoing.isEmpty()) {
+            List<Synapse> sorted = sortedOutgoing(fromId);
+            if (sorted.isEmpty()) {
                 continue;
             }
-            outgoing.values().stream()
-                    .filter(s -> s.weight() >= minWeight)
-                    .filter(s -> !filterRelations || relationKinds.contains(s.relationKind()))
-                    .sorted(Comparator.comparingDouble(Synapse::weight).reversed())
-                    .limit(limitPerUnit)
-                    .forEach(results::add);
+            int added = 0;
+            for (Synapse synapse : sorted) {
+                if (synapse.weight() < minWeight) {
+                    break;
+                }
+                if (filterRelations && !relationKinds.contains(synapse.relationKind())) {
+                    continue;
+                }
+                results.add(synapse);
+                if (++added >= limitPerUnit) {
+                    break;
+                }
+            }
         }
         return results;
+    }
+
+    private List<Synapse> sortedOutgoing(String fromId) {
+        List<Synapse> cached = sortedOutgoingCache.get(fromId);
+        if (cached != null) {
+            return cached;
+        }
+        Map<String, Synapse> outgoing = outgoingByFrom.get(fromId);
+        if (outgoing == null || outgoing.isEmpty()) {
+            return List.of();
+        }
+        List<Synapse> sorted = new ArrayList<>(outgoing.values());
+        sorted.sort(Comparator.comparingDouble(Synapse::weight).reversed());
+        sortedOutgoingCache.put(fromId, sorted);
+        return sorted;
     }
 
     @Override
@@ -457,6 +488,7 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
 
         synapsesByKey.clear();
         outgoingByFrom.clear();
+        sortedOutgoingCache.clear();
         for (Synapse synapse : kept) {
             putSynapseInMemory(synapse);
         }
@@ -523,6 +555,7 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
         unitsByNormalizedLabel.clear();
         synapsesByKey.clear();
         outgoingByFrom.clear();
+        sortedOutgoingCache.clear();
         postingsByUnit.clear();
         unitIdsByEvent.clear();
     }
@@ -537,6 +570,7 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
         synapsesByKey.put(key, synapse);
         outgoingByFrom.computeIfAbsent(synapse.fromUnitId(), ignored -> new LinkedHashMap<>())
                 .put(synapse.toUnitId() + "|" + synapse.relationKind(), synapse);
+        sortedOutgoingCache.remove(synapse.fromUnitId());
     }
 
     private void putPostingInMemory(EngramPosting posting) {

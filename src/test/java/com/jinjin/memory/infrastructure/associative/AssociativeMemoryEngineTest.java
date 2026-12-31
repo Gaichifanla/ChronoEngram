@@ -256,6 +256,31 @@ class AssociativeMemoryEngineTest {
         assertEquals(List.of("e2"), correctionOnly.selectedMemories().stream().map(m -> m.eventId()).toList());
     }
 
+    @Test
+    void scaleBenchmarkMaintainsMultiHopRecallZeroHubLeakAndLowLatency(@TempDir Path tempDir) throws IOException {
+        JsonlMemoryRepository memoryRepo = new JsonlMemoryRepository(tempDir.resolve("memory.jsonl"));
+        com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository timelineRepo =
+                new com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository(tempDir.resolve("timeline"));
+        JsonlAssociativeMemoryRepository assocRepo = new JsonlAssociativeMemoryRepository(tempDir.resolve("associative"));
+
+        AssociativeBenchmarkRunner runner = new AssociativeBenchmarkRunner();
+        AssociativeBenchmarkRunner.BenchmarkConfig config = new AssociativeBenchmarkRunner.BenchmarkConfig(
+                1_500, 6, 30, 2, true, 20261231L
+        );
+        AssociativeBenchmarkRunner.BenchmarkReport report = runner.run(
+                "JUnit-JSONL", "bench-unit", memoryRepo, timelineRepo, assocRepo, config
+        );
+
+        assertTrue(report.overallRecallAt5() >= 0.90,
+                "Expected >= 90% overall multi-hop Recall@5, got: " + report.formatMarkdown());
+        assertEquals(0.0, report.hubLeakRate(), 1e-9,
+                "Hub leak rate must be strictly 0.0%, got: " + report.formatMarkdown());
+        assertEquals(1.0, report.correctionIsolationRate(), 1e-9,
+                "CO_OCCUR perspective must stay isolated from CORRECTION-only bridges");
+        assertTrue(report.overallP95Ms() < 50.0,
+                "Expected P95 latency < 50ms at 1.5K scale, got: " + report.overallP95Ms() + " ms");
+    }
+
     private static MemoryEvent event(
             String id,
             String topic,

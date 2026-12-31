@@ -278,7 +278,7 @@ public class AssociativeConsolidator {
                                     s.coActivationCount(), from.occurrenceCount(), to.occurrenceCount(), globalDocs
                             ) * boost
                     );
-                    if (Math.abs(freshWeight - s.weight()) >= 0.005) {
+                    if (freshWeight >= MIN_PRUNE_WEIGHT && Math.abs(freshWeight - s.weight()) >= 0.005) {
                         recalibrated.add(new Synapse(
                                 s.fromUnitId(), s.toUnitId(), s.relationKind(),
                                 freshWeight, s.coActivationCount(), s.lastStrengthenedAt()
