@@ -82,9 +82,31 @@ class PostgresInfrastructureTest {
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_event_relations")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_graph_nodes")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_graph_links")));
-        assertTrue(statements.stream().anyMatch(s -> s.contains("uq_memory_event_relations_edge")));
-        assertTrue(statements.stream().anyMatch(s -> s.contains("uq_memory_graph_links_edge")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("USING hnsw")));
+    }
+
+    @Test
+    void consistencyV3MigrationSqlLoadsAndDeduplicatesBeforeUniqueIndexes() throws IOException {
+        String v3Sql = PostgresDataSourceFactory.loadSchemaSql("/db/V3__derived_index_consistency.sql");
+        List<String> statements = PostgresDataSourceFactory.splitSqlStatements(v3Sql);
+        assertTrue(statements.size() >= 6, "Expected dedup deletes, unique indexes, claim table, and backfill in V3");
+        int dedupRelIdx = indexOfContaining(statements, "DELETE FROM memory_event_relations");
+        int uqRelIdx = indexOfContaining(statements, "uq_memory_event_relations_edge");
+        int dedupLinkIdx = indexOfContaining(statements, "DELETE FROM memory_graph_links");
+        int uqLinkIdx = indexOfContaining(statements, "uq_memory_graph_links_edge");
+        assertTrue(dedupRelIdx >= 0 && uqRelIdx > dedupRelIdx, "Must deduplicate timeline relations before unique index");
+        assertTrue(dedupLinkIdx >= 0 && uqLinkIdx > dedupLinkIdx, "Must deduplicate graph links before unique index");
+        assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS assoc_indexed_events")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("INSERT INTO assoc_indexed_events")));
+    }
+
+    private static int indexOfContaining(List<String> statements, String needle) {
+        for (int i = 0; i < statements.size(); i++) {
+            if (statements.get(i).contains(needle)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     @Test

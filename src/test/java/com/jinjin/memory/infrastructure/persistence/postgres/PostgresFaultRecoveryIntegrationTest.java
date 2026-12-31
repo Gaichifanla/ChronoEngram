@@ -12,14 +12,18 @@ import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.MemoryEventRelation;
 import com.jinjin.memory.domain.MemoryLayer;
 import com.jinjin.memory.domain.MemoryLink;
+import com.jinjin.memory.domain.MemoryLinkType;
 import com.jinjin.memory.domain.MemoryNode;
 import com.jinjin.memory.domain.MemoryUnit;
+import com.jinjin.memory.domain.MemoryUnitType;
 import com.jinjin.memory.domain.RecallRequest;
+import com.jinjin.memory.domain.Synapse;
 import com.jinjin.memory.domain.TemporalPrecision;
 import com.jinjin.memory.domain.TemporalRange;
 import com.jinjin.memory.infrastructure.associative.AssociativeConsolidator;
 import com.jinjin.memory.infrastructure.associative.AssociativeMemoryEngine;
 import com.jinjin.memory.infrastructure.associative.SparseUnitEncoder;
+import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.EngramPosting;
 import com.jinjin.memory.infrastructure.persistence.BenchmarkQuestionWriter;
 import com.jinjin.memory.infrastructure.persistence.MemoryGraphRepository;
 import com.jinjin.memory.infrastructure.persistence.MemoryTimelineRepository;
@@ -41,7 +45,9 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.Collection;
@@ -60,25 +66,32 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * End-to-end fault-injection, idempotency, concurrency, delete non-resurrection, and crash-recovery
- * integration test against a real PostgreSQL 16 (+ pgvector + pg_trgm) database.
+ * End-to-end fault-injection, cross-process DB atomic idempotency, stale-snapshot delete exclusion,
+ * partial graph write recovery, legacy V1/V2 -> V3 upgrade migration, and crash-recovery integration
+ * tests against a real PostgreSQL 16 (+ pgvector + pg_trgm) database.
  * Automatically skipped when no PostgreSQL instance is configured via CHRONO_TEST_PG_URL.
  */
 class PostgresFaultRecoveryIntegrationTest {
 
-    @Test
-    void postgresFaultRecoveryIdempotencyDeleteAndCrashRecovery(@TempDir Path tempDir) throws Exception {
+    private record PgEnv(String url, String user, String password) {
+    }
+
+    private static PgEnv requirePostgres() {
         String pgUrl = System.getenv("CHRONO_TEST_PG_URL");
         Assumptions.assumeTrue(pgUrl != null && !pgUrl.isBlank(),
                 "Skipping real PostgreSQL integration test (set CHRONO_TEST_PG_URL to run)");
-
         String pgUser = Optional.ofNullable(System.getenv("CHRONO_TEST_PG_USER")).filter(s -> !s.isBlank()).orElse("postgres");
         String pgPass = Optional.ofNullable(System.getenv("CHRONO_TEST_PG_PASSWORD")).orElse("");
         Assumptions.assumeTrue(canConnect(pgUrl, pgUser, pgPass),
                 "Skipping real PostgreSQL integration test (PostgreSQL unreachable at " + pgUrl + ")");
+        return new PgEnv(pgUrl, pgUser, pgPass);
+    }
 
+    @Test
+    void postgresFaultRecoveryIdempotencyDeleteAndCrashRecovery(@TempDir Path tempDir) throws Exception {
+        PgEnv env = requirePostgres();
         String ns = "pg-it-" + UUID.randomUUID().toString().substring(0, 8);
-        PostgresConfig config = new PostgresConfig(pgUrl, pgUser, pgPass, ns, "it-user", "it-agent", 8, true);
+        PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "it-user", "it-agent", 10, true);
 
         try (HikariDataSource ds = PostgresDataSourceFactory.create(config)) {
             PostgresMemoryRepository memoryRepo = new PostgresMemoryRepository(ds, config);
@@ -104,11 +117,21 @@ class PostgresFaultRecoveryIntegrationTest {
                     if (failGraph.get()) throw new IOException("Injected PG graph link fault");
                     rawGraphRepo.appendLinks(links);
                 }
+                @Override public void appendNodesAndLinks(List<MemoryNode> nodes, List<MemoryLink> links) throws IOException {
+                    if (failGraph.get()) throw new IOException("Injected PG atomic graph fault");
+                    rawGraphRepo.appendNodesAndLinks(nodes, links);
+                }
                 @Override public List<MemoryNode> loadNodes() throws IOException { return rawGraphRepo.loadNodes(); }
                 @Override public List<MemoryLink> loadLinks() throws IOException { return rawGraphRepo.loadLinks(); }
                 @Override public void clear() throws IOException { rawGraphRepo.clear(); }
                 @Override public Set<String> findExistingTraceIds(Collection<String> ids) throws IOException {
                     return rawGraphRepo.findExistingTraceIds(ids);
+                }
+                @Override public Set<String> findCompleteTraceIds(Collection<String> ids) throws IOException {
+                    return rawGraphRepo.findCompleteTraceIds(ids);
+                }
+                @Override public Map<String, MemoryNode> findNodesByLayerAndLabels(Map<MemoryLayer, Set<String>> map) throws IOException {
+                    return rawGraphRepo.findNodesByLayerAndLabels(map);
                 }
                 @Override public void deleteTraceNode(String eventId) throws IOException { rawGraphRepo.deleteTraceNode(eventId); }
             };
@@ -220,7 +243,6 @@ class PostgresFaultRecoveryIntegrationTest {
                 f2.get();
             }
 
-            // Re-run foreground repair again to prove repeated execution is strictly idempotent in PostgreSQL
             service.repairPendingIndexes();
             assertEquals(0, service.pendingIndexRepairCount());
             assertEquals(1, rawTimelineRepo.loadRelations().size(), "PG unique edge constraint must keep relation count at 1");
@@ -228,31 +250,9 @@ class PostgresFaultRecoveryIntegrationTest {
             List<MemoryUnit> canary = assocRepo.findUnitsByNormalizedLabels(List.of("金丝雀回滚"));
             assertEquals(1, canary.size());
             assertEquals(1L, canary.getFirst().occurrenceCount(), "PG unit occurrenceCount must remain 1");
-            assertEquals(1, rawGraphRepo.findExistingTraceIds(List.of(e2.id())).size());
+            assertEquals(1, rawGraphRepo.findCompleteTraceIds(List.of(e2.id())).size());
 
-            // 4. Delete before repair: never resurrects in PostgreSQL
-            failTimeline.set(true);
-            failGraph.set(true);
-            failAssociative.set(true);
-            MemoryEvent e3 = service.add(new AddMemoryRequest(
-                    "极光网关临时启用影子流量演练。", "极光网关升级", EventType.UPDATE, List.of("极光网关", "影子流量"), "pg-it"
-            ));
-            assertEquals(1, service.pendingIndexRepairCount());
-            failTimeline.set(false);
-            failGraph.set(false);
-            failAssociative.set(false);
-
-            assertTrue(memoryRepo.softDelete(e3.id()));
-            service.repairPendingIndexes();
-            externalWorker.consolidateMinor();
-            assertEquals(0, service.pendingIndexRepairCount());
-            assertFalse(assocRepo.hasEngram(e3.id()), "Deleted event must not resurrect in PG associative store");
-            assertTrue(rawGraphRepo.findExistingTraceIds(List.of(e3.id())).isEmpty(),
-                    "Deleted event must not resurrect in PG graph store");
-            assertTrue(rawTimelineRepo.loadRelations().stream().noneMatch(r -> r.toEventId().equals(e3.id())),
-                    "Deleted event must not resurrect in PG timeline relations");
-
-            // 5. Hard crash recovery on PostgreSQL: write directly to memory_events, recover all 3 derived indexes
+            // 4. Hard crash recovery on PostgreSQL + orphaned partial TRACE node recovery (P0-3)
             Instant c1Time = Instant.now().plusSeconds(10);
             Instant c2Time = c1Time.plusSeconds(10);
             String c1Id = "pg-crash-1-" + ns;
@@ -273,15 +273,224 @@ class PostgresFaultRecoveryIntegrationTest {
             );
             memoryRepo.appendAll(List.of(c1, c2));
 
+            // Inject an orphaned partial TRACE node for c2 with ZERO links (simulates legacy/partial state)
+            rawGraphRepo.appendNode(new MemoryNode(
+                    c2Id, MemoryLayer.TRACE, c2.title(), c2.title(), c2.content(),
+                    List.of("支付路由"), c2.entities(), 1.0, 0, c2Time, c2Time, c2Time, 1
+            ));
+            assertTrue(rawGraphRepo.findExistingTraceIds(List.of(c2Id)).contains(c2Id));
+            assertTrue(rawGraphRepo.findCompleteTraceIds(List.of(c2Id)).isEmpty(),
+                    "Orphaned TRACE node with 0 links must not be reported complete");
+
             externalWorker.consolidateMinor();
             assertTrue(assocRepo.hasEngram(c1Id) && assocRepo.hasEngram(c2Id));
-            assertEquals(Set.of(c1Id, c2Id), rawGraphRepo.findExistingTraceIds(List.of(c1Id, c2Id)));
+            assertEquals(Set.of(c1Id, c2Id), rawGraphRepo.findCompleteTraceIds(List.of(c1Id, c2Id)),
+                    "Consolidator must heal missing links on orphaned TRACE node and recover c1");
             assertTrue(rawTimelineRepo.loadRelations().stream().anyMatch(r ->
                     r.fromEventId().equals(c1Id) && r.toEventId().equals(c2Id) && r.type() == EventRelationType.CORRECTS));
 
             ContextPack pack = service.selectContext(RecallRequest.of("分批灰度", 5, 1500));
             assertFalse(pack.abstained());
             assertEquals(c2Id, pack.selectedMemories().getFirst().eventId());
+        }
+    }
+
+    @Test
+    void crossProcessAtomicIdempotencyAndStaleSnapshotDeleteExclusionInPostgres() throws Exception {
+        PgEnv env = requirePostgres();
+        String ns = "pg-xproc-" + UUID.randomUUID().toString().substring(0, 8);
+        PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "it-user", "it-agent", 10, true);
+
+        try (HikariDataSource ds = PostgresDataSourceFactory.create(config)) {
+            PostgresMemoryRepository memoryRepo = new PostgresMemoryRepository(ds, config);
+            // Two completely separate repository instances simulating two independent JVM processes (bypassing JVM locks!)
+            PostgresAssociativeMemoryRepository processARepo = new PostgresAssociativeMemoryRepository(ds, config);
+            PostgresAssociativeMemoryRepository processBRepo = new PostgresAssociativeMemoryRepository(ds, config);
+            PostgresMemoryGraphRepository processBGraphRepo = new PostgresMemoryGraphRepository(ds, config);
+            PostgresMemoryTimelineRepository processBTimelineRepo = new PostgresMemoryTimelineRepository(ds, config);
+
+            // P0-1: Two separate processes race directly at DB layer (bypassing JVM EventLockRegistry) on the exact same eventId
+            Instant now = Instant.now();
+            String raceEventId = "xproc-race-" + ns;
+            MemoryEvent raceEvent = new MemoryEvent(
+                    raceEventId, "跨进程幂等", EventType.OBSERVATION, "跨进程幂等",
+                    "量子网关节点启动自检。", List.of(), List.of("量子网关", "节点自检"),
+                    "", "", "", List.of(),
+                    TemporalRange.point(now, TemporalPrecision.EXACT, "", 0.9),
+                    now, "xproc", 0.9, false
+            );
+            memoryRepo.append(raceEvent);
+
+            List<MemoryUnit> unitsA = List.of(
+                    new MemoryUnit("uA-1-" + ns, MemoryUnitType.ENTITY, "量子网关", 1, 0, 0.5, now, now),
+                    new MemoryUnit("uA-2-" + ns, MemoryUnitType.ENTITY, "节点自检", 1, 0, 0.5, now, now)
+            );
+            List<Synapse> synA = List.of(
+                    new Synapse("uA-1-" + ns, "uA-2-" + ns, Synapse.RELATION_CO_OCCUR, 0.6, 1, now)
+            );
+            List<EngramPosting> postA = List.of(
+                    new EngramPosting("uA-1-" + ns, raceEventId, 1.0, 1.414),
+                    new EngramPosting("uA-2-" + ns, raceEventId, 1.0, 1.414)
+            );
+
+            List<MemoryUnit> unitsB = List.of(
+                    new MemoryUnit("uB-1-" + ns, MemoryUnitType.ENTITY, "量子网关", 1, 0, 0.5, now, now),
+                    new MemoryUnit("uB-2-" + ns, MemoryUnitType.ENTITY, "节点自检", 1, 0, 0.5, now, now)
+            );
+            List<Synapse> synB = List.of(
+                    new Synapse("uB-1-" + ns, "uB-2-" + ns, Synapse.RELATION_CO_OCCUR, 0.6, 1, now)
+            );
+            List<EngramPosting> postB = List.of(
+                    new EngramPosting("uB-1-" + ns, raceEventId, 1.0, 1.414),
+                    new EngramPosting("uB-2-" + ns, raceEventId, 1.0, 1.414)
+            );
+
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch go = new CountDownLatch(1);
+            boolean wonA;
+            boolean wonB;
+            try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+                Future<Boolean> fa = pool.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    return processARepo.upsertIncrementalForEvent(raceEventId, unitsA, synA, postA);
+                });
+                Future<Boolean> fb = pool.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    return processBRepo.upsertIncrementalForEvent(raceEventId, unitsB, synB, postB);
+                });
+                ready.await();
+                go.countDown();
+                wonA = fa.get();
+                wonB = fb.get();
+            }
+
+            assertTrue(wonA ^ wonB, "Exactly one process must win the DB-level assoc_indexed_events claim");
+            assertEquals(1L, processARepo.countEngrams(), "engram_count must be strictly 1 across 2 racing processes");
+            List<MemoryUnit> units = processARepo.findUnitsByNormalizedLabels(List.of("量子网关"));
+            assertEquals(1, units.size());
+            assertEquals(1L, units.getFirst().occurrenceCount(), "unit doc_freq must be strictly 1 (never 2)");
+
+            // P0-2: Cross-process stale-snapshot delete exclusion at DB layer (FOR SHARE lock on memory_events)
+            String deletedId = "xproc-del-" + ns;
+            MemoryEvent deletedEvent = new MemoryEvent(
+                    deletedId, "跨进程幂等", EventType.UPDATE, "临时机密",
+                    "即将被删除的机密信息。", List.of(), List.of("机密标签"),
+                    "", "", "", List.of(),
+                    TemporalRange.point(now.plusSeconds(2), TemporalPrecision.EXACT, "", 0.9),
+                    now.plusSeconds(2), "xproc", 0.9, false
+            );
+            memoryRepo.append(deletedEvent);
+
+            // Process A soft-deletes the event BEFORE Process B commits its stale snapshot writes
+            assertTrue(memoryRepo.softDelete(deletedId));
+
+            // Process B attempts to write associative, graph, AND timeline rows using its stale snapshot
+            boolean wroteAssoc = processBRepo.upsertIncrementalForEvent(
+                    deletedId,
+                    List.of(new MemoryUnit("uDel-" + ns, MemoryUnitType.ENTITY, "机密标签", 1, 0, 0.5, now, now)),
+                    List.of(),
+                    List.of(new EngramPosting("uDel-" + ns, deletedId, 1.0, 1.0))
+            );
+            assertFalse(wroteAssoc, "FOR SHARE check must reject associative write for soft-deleted event");
+            assertFalse(processBRepo.hasEngram(deletedId));
+            assertEquals(1L, processBRepo.countEngrams(), "engram_count must remain 1");
+
+            MemoryNode staleTrace = new MemoryNode(
+                    deletedId, MemoryLayer.TRACE, "临时机密", "临时机密", "即将被删除的机密信息。",
+                    List.of("机密标签"), List.of("机密标签"), 1.0, 0, now, now, now, 1
+            );
+            MemoryNode concept = new MemoryNode(
+                    "cDel-" + ns, MemoryLayer.CONCEPT, "机密标签", "机密标签", "",
+                    List.of("机密标签"), List.of(), 0.8, 0, now, now, now, 1
+            );
+            MemoryLink staleLink = new MemoryLink(
+                    "lDel-" + ns, deletedId, concept.id(), MemoryLinkType.DERIVED_FROM, 1.0, 0.9, now, now
+            );
+            processBGraphRepo.appendNodesAndLinks(List.of(staleTrace, concept), List.of(staleLink));
+            assertTrue(processBGraphRepo.findExistingTraceIds(List.of(deletedId)).isEmpty(),
+                    "FOR SHARE check must reject TRACE node creation for soft-deleted event");
+            assertTrue(processBGraphRepo.loadLinks().stream().noneMatch(l -> l.fromNodeId().equals(deletedId)),
+                    "FOR SHARE check must reject DERIVED_FROM link creation for soft-deleted event");
+
+            processBTimelineRepo.append(new MemoryEventRelation(
+                    "rel-del-" + ns, "跨进程幂等", raceEventId, deletedId, EventRelationType.UPDATES, 0.9
+            ));
+            assertTrue(processBTimelineRepo.loadRelations().stream().noneMatch(r -> r.toEventId().equals(deletedId)),
+                    "FOR SHARE check must reject timeline relation creation for soft-deleted event");
+        }
+    }
+
+    @Test
+    void legacyDatabaseWithDuplicateDerivedEdgesUpgradesCleanlyViaV3Migration() throws Exception {
+        PgEnv env = requirePostgres();
+        String ns = "pg-mig-" + UUID.randomUUID().toString().substring(0, 8);
+        PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "mig", "mig", 4, false);
+
+        try (HikariDataSource ds = PostgresDataSourceFactory.create(config)) {
+            // Simulate a legacy V1 + V2 database (drop V3 unique indexes and claim table, insert duplicate edges)
+            try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
+                st.execute("DROP INDEX IF EXISTS uq_memory_event_relations_edge");
+                st.execute("DROP INDEX IF EXISTS uq_memory_graph_links_edge");
+                st.execute("DROP TABLE IF EXISTS assoc_indexed_events");
+                // Ensure V1 + V2 tables exist
+                for (String ddl : PostgresDataSourceFactory.splitSqlStatements(
+                        PostgresDataSourceFactory.loadSchemaSql("/db/V1__init_schema.sql"))) {
+                    st.execute(ddl);
+                }
+                for (String ddl : PostgresDataSourceFactory.splitSqlStatements(
+                        PostgresDataSourceFactory.loadSchemaSql("/db/V2__associative_schema.sql"))) {
+                    st.execute(ddl);
+                }
+
+                // Insert 2 active events + 2 DUPLICATE timeline relations + 2 DUPLICATE graph links + 1 V2 posting
+                String e1 = "mig-e1-" + ns;
+                String e2 = "mig-e2-" + ns;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO memory_events (id, namespace, topic_key, content, occurred_start, occurred_end, learned_at) "
+                                + "VALUES (?, ?, 'mig-topic', 'legacy content', NOW(), NOW(), NOW()) ON CONFLICT (id) DO NOTHING")) {
+                    ps.setString(1, e1);
+                    ps.setString(2, ns);
+                    ps.executeUpdate();
+                    ps.setString(1, e2);
+                    ps.setString(2, ns);
+                    ps.executeUpdate();
+                }
+
+                st.execute("INSERT INTO memory_event_relations (id, namespace, topic_key, from_event_id, to_event_id, relation_type, confidence) "
+                        + "VALUES ('dup-rel-1-" + ns + "', '" + ns + "', 'mig-topic', '" + e1 + "', '" + e2 + "', 'CORRECTS', 0.8), "
+                        + "('dup-rel-2-" + ns + "', '" + ns + "', 'mig-topic', '" + e1 + "', '" + e2 + "', 'CORRECTS', 0.95)");
+
+                st.execute("INSERT INTO memory_graph_links (id, namespace, from_node_id, to_node_id, link_type, weight, confidence, created_at, updated_at) "
+                        + "VALUES ('dup-lnk-1-" + ns + "', '" + ns + "', '" + e1 + "', 'concept-" + ns + "', 'DERIVED_FROM', 0.5, 0.8, NOW(), NOW()), "
+                        + "('dup-lnk-2-" + ns + "', '" + ns + "', '" + e1 + "', 'concept-" + ns + "', 'DERIVED_FROM', 1.0, 0.9, NOW(), NOW())");
+
+                String unitId = "mig-u-" + ns;
+                st.execute("INSERT INTO assoc_units (id, namespace, unit_type, label, normalized_label, doc_freq) "
+                        + "VALUES ('" + unitId + "', '" + ns + "', 'ENTITY', '旧版词', '旧版词', 1)");
+                st.execute("INSERT INTO assoc_engram_postings (namespace, unit_id, event_id, strength, engram_norm) "
+                        + "VALUES ('" + ns + "', '" + unitId + "', '" + e1 + "', 1.0, 1.0)");
+            }
+
+            // Now run full auto-initialization (V1 + V2 + V3): must deduplicate & succeed cleanly!
+            assertDoesNotThrow(() -> PostgresDataSourceFactory.initializeSchema(ds),
+                    "Upgrading legacy DB with duplicate edges must succeed via V3 deduplication migration");
+
+            PostgresMemoryTimelineRepository timelineRepo = new PostgresMemoryTimelineRepository(ds, config);
+            PostgresMemoryGraphRepository graphRepo = new PostgresMemoryGraphRepository(ds, config);
+            PostgresAssociativeMemoryRepository assocRepo = new PostgresAssociativeMemoryRepository(ds, config);
+
+            List<MemoryEventRelation> rels = timelineRepo.loadRelations();
+            assertEquals(1, rels.size(), "Duplicate legacy timeline relations must be deduplicated to 1");
+            assertEquals(0.95, rels.getFirst().confidence(), 1e-6, "Highest-confidence legacy relation should be kept");
+
+            List<MemoryLink> links = graphRepo.loadLinks();
+            assertEquals(1, links.size(), "Duplicate legacy graph links must be deduplicated to 1");
+            assertEquals(1.0, links.getFirst().weight(), 1e-6, "Highest-weight legacy graph link should be kept");
+
+            assertTrue(assocRepo.hasEngram("mig-e1-" + ns),
+                    "V3 migration must backfill assoc_indexed_events from existing V2 postings");
         }
     }
 

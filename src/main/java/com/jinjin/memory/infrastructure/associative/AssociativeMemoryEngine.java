@@ -10,6 +10,7 @@ import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.EngramPosting;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.ScoredEventId;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.SpreadQuery;
+import com.jinjin.memory.infrastructure.util.EventLockRegistry;
 import com.jinjin.memory.infrastructure.util.SnowflakeIdGenerator;
 import com.jinjin.memory.infrastructure.util.TextNormalizer;
 
@@ -131,14 +132,11 @@ public class AssociativeMemoryEngine {
         }
     }
 
-    private static final int EVENT_LOCK_STRIPES = 64;
-
     private final AssociativeMemoryRepository repository;
     private final SparseUnitEncoder encoder;
     private final SnowflakeIdGenerator idGenerator = SnowflakeIdGenerator.defaultGenerator();
     private final ConcurrentHashMap<String, LongAdder> pendingTouches = new ConcurrentHashMap<>();
     private final AtomicBoolean flushScheduled = new AtomicBoolean(false);
-    private final Object[] eventLocks = createEventLocks();
 
     public AssociativeMemoryEngine(AssociativeMemoryRepository repository, SparseUnitEncoder encoder) {
         this.repository = repository;
@@ -148,14 +146,14 @@ public class AssociativeMemoryEngine {
     /**
      * Pure incremental idempotent write: encodes a single event into sparse units, directed CO_OCCUR synapses,
      * and inverted postings without scanning existing memories or rewriting full tables.
-     * If the event already has postings in the repository, this call is a strict no-op so retries/compaction
-     * never double-count unit occurrence frequencies or co-activation weights.
+     * Single-JVM callers serialize via {@link EventLockRegistry}; cross-JVM callers serialize atomically inside
+     * {@link AssociativeMemoryRepository#upsertIncrementalForEvent} (DB row lock + unique event claim).
      */
     public void learn(MemoryEvent record) throws IOException {
         if (record == null || record.deleted() || record.id() == null || record.id().isBlank()) {
             return;
         }
-        synchronized (eventLock(record.id())) {
+        synchronized (EventLockRegistry.lockFor(record.id())) {
             if (repository.hasEngram(record.id())) {
                 return;
             }
@@ -204,7 +202,7 @@ public class AssociativeMemoryEngine {
             }
 
             List<Synapse> updatedSynapses = buildIncrementalDirectedSynapses(nonHubIds, unitById, totalDocs, now);
-            repository.upsertIncremental(updatedUnits, updatedSynapses, postings);
+            repository.upsertIncrementalForEvent(record.id(), updatedUnits, updatedSynapses, postings);
         }
     }
 
@@ -231,21 +229,9 @@ public class AssociativeMemoryEngine {
         if (eventId == null || eventId.isBlank()) {
             return;
         }
-        synchronized (eventLock(eventId)) {
+        synchronized (EventLockRegistry.lockFor(eventId)) {
             repository.deletePostingsForEvent(eventId);
         }
-    }
-
-    private Object eventLock(String eventId) {
-        return eventLocks[Math.floorMod(eventId.hashCode(), eventLocks.length)];
-    }
-
-    private static Object[] createEventLocks() {
-        Object[] locks = new Object[EVENT_LOCK_STRIPES];
-        for (int i = 0; i < locks.length; i++) {
-            locks[i] = new Object();
-        }
-        return locks;
     }
 
     /**

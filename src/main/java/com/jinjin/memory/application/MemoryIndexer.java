@@ -70,8 +70,36 @@ public class MemoryIndexer {
     }
 
     /**
-     * Idempotently indexes only active events that do not yet have a TRACE node in the graph store.
-     * Safe under repeated foreground retries, background crash recovery, and concurrent callers.
+     * Returns IDs of active events that do not yet have BOTH a TRACE node and outgoing graph links.
+     */
+    public Set<String> findIncompleteIds(List<MemoryEvent> records) throws IOException {
+        if (records == null || records.isEmpty()) {
+            return Set.of();
+        }
+        List<String> activeIds = new ArrayList<>();
+        for (MemoryEvent record : records) {
+            if (record != null && !record.deleted() && record.id() != null && !record.id().isBlank()) {
+                activeIds.add(record.id());
+            }
+        }
+        if (activeIds.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> complete = repository.findCompleteTraceIds(activeIds);
+        Set<String> incomplete = new LinkedHashSet<>();
+        for (String id : activeIds) {
+            if (!complete.contains(id)) {
+                incomplete.add(id);
+            }
+        }
+        return incomplete;
+    }
+
+    /**
+     * Idempotently indexes active events that do not yet have BOTH a TRACE node and outgoing graph links.
+     * Uses targeted batch node lookups (O(k) w.r.t. batch size, avoiding full-graph scans) and commits
+     * nodes + links atomically via {@link MemoryGraphRepository#appendNodesAndLinks}.
+     * Partial writes where nodes succeeded and links failed are automatically detected and repaired.
      */
     public synchronized int indexMissing(List<MemoryEvent> records) throws IOException {
         if (records == null || records.isEmpty()) {
@@ -89,59 +117,75 @@ public class MemoryIndexer {
             return 0;
         }
 
-        Set<String> existingTraceIds = new LinkedHashSet<>(repository.findExistingTraceIds(activeIds));
+        Set<String> completeTraceIds = new LinkedHashSet<>(repository.findCompleteTraceIds(activeIds));
         List<MemoryEvent> missing = active.stream()
-                .filter(record -> !existingTraceIds.contains(record.id()))
+                .filter(record -> !completeTraceIds.contains(record.id()))
                 .toList();
         if (missing.isEmpty()) {
             return 0;
         }
 
-        Map<String, MemoryNode> nodeCache = new LinkedHashMap<>();
-        for (MemoryNode node : repository.loadNodes()) {
-            if (node.layer() == MemoryLayer.TRACE) {
-                existingTraceIds.add(node.id());
-            } else {
-                nodeCache.put(key(node.layer(), node.label()), node);
+        // Targeted lookup of existing TRACE nodes (for partial-write recovery) and only the needed upper-layer nodes
+        List<String> missingIds = missing.stream().map(MemoryEvent::id).toList();
+        Set<String> existingTraceIds = new LinkedHashSet<>(repository.findExistingTraceIds(missingIds));
+
+        Map<MemoryLayer, Set<String>> neededLabelsByLayer = new LinkedHashMap<>();
+        for (MemoryEvent record : missing) {
+            neededLabelsByLayer.computeIfAbsent(MemoryLayer.SCHEMA, ignored -> new LinkedHashSet<>())
+                    .add(normalizeLabel(schemaLabel(record)));
+            neededLabelsByLayer.computeIfAbsent(MemoryLayer.THEME, ignored -> new LinkedHashSet<>())
+                    .add(normalizeLabel(themeLabel(record)));
+            String concept = normalizeLabel(conceptLabel(record));
+            Set<String> concepts = neededLabelsByLayer.computeIfAbsent(MemoryLayer.CONCEPT, ignored -> new LinkedHashSet<>());
+            concepts.add(concept);
+            for (String entity : record.entities()) {
+                concepts.add(normalizeLabel(entity));
             }
         }
-        Set<String> existingLinkKeys = new LinkedHashSet<>();
-        for (MemoryLink existingLink : repository.loadLinks()) {
-            existingLinkKeys.add(linkKey(existingLink.fromNodeId(), existingLink.toNodeId(), existingLink.type()));
-        }
+
+        Map<String, MemoryNode> nodeCache = new LinkedHashMap<>(
+                repository.findNodesByLayerAndLabels(neededLabelsByLayer)
+        );
+        Set<String> batchLinkKeys = new LinkedHashSet<>();
 
         List<MemoryNode> newNodes = new ArrayList<>();
         List<MemoryLink> newLinks = new ArrayList<>();
         int indexedCount = 0;
+        Set<String> processedInBatch = new LinkedHashSet<>();
         for (MemoryEvent record : missing) {
-            if (!existingTraceIds.add(record.id())) {
+            if (!processedInBatch.add(record.id())) {
                 continue;
             }
             Instant now = Instant.now();
             MemoryNode trace = traceNode(record, now);
-            newNodes.add(trace);
+            if (existingTraceIds.add(record.id())) {
+                newNodes.add(trace);
+            }
             indexedCount++;
 
             MemoryNode schema = ensureNode(nodeCache, newNodes, MemoryLayer.SCHEMA, schemaLabel(record), now);
             MemoryNode theme = ensureNode(nodeCache, newNodes, MemoryLayer.THEME, themeLabel(record), now);
             MemoryNode concept = ensureNode(nodeCache, newNodes, MemoryLayer.CONCEPT, conceptLabel(record), now);
 
-            addLinkIfAbsent(existingLinkKeys, newLinks, theme.id(), schema.id(), MemoryLinkType.PART_OF, 0.9, now);
-            addLinkIfAbsent(existingLinkKeys, newLinks, concept.id(), theme.id(), MemoryLinkType.PART_OF, 0.9, now);
-            addLinkIfAbsent(existingLinkKeys, newLinks, trace.id(), concept.id(), MemoryLinkType.DERIVED_FROM, 1.0, now);
+            addLinkIfAbsent(batchLinkKeys, newLinks, theme.id(), schema.id(), MemoryLinkType.PART_OF, 0.9, now);
+            addLinkIfAbsent(batchLinkKeys, newLinks, concept.id(), theme.id(), MemoryLinkType.PART_OF, 0.9, now);
+            addLinkIfAbsent(batchLinkKeys, newLinks, trace.id(), concept.id(), MemoryLinkType.DERIVED_FROM, 1.0, now);
 
             for (String entity : record.entities()) {
                 if (!entity.equals(concept.label())) {
                     MemoryNode entityConcept = ensureNode(nodeCache, newNodes, MemoryLayer.CONCEPT, entity, now);
-                    addLinkIfAbsent(existingLinkKeys, newLinks, concept.id(), entityConcept.id(), MemoryLinkType.RELATED, 0.55, now);
-                    addLinkIfAbsent(existingLinkKeys, newLinks, trace.id(), entityConcept.id(), MemoryLinkType.DERIVED_FROM, 0.75, now);
+                    addLinkIfAbsent(batchLinkKeys, newLinks, concept.id(), entityConcept.id(), MemoryLinkType.RELATED, 0.55, now);
+                    addLinkIfAbsent(batchLinkKeys, newLinks, trace.id(), entityConcept.id(), MemoryLinkType.DERIVED_FROM, 0.75, now);
                 }
             }
         }
 
-        repository.appendNodes(newNodes);
-        repository.appendLinks(newLinks);
+        repository.appendNodesAndLinks(newNodes, newLinks);
         return indexedCount;
+    }
+
+    private static String normalizeLabel(String label) {
+        return label == null || label.isBlank() ? "未分类" : label.trim();
     }
 
     private void addLinkIfAbsent(

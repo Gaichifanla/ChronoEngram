@@ -20,6 +20,7 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -568,8 +569,11 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             upsertSynapses(connection, synapses);
             upsertPostings(connection, postings);
             if (postings != null && !postings.isEmpty()) {
-                long distinctEvents = postings.stream().map(EngramPosting::eventId).distinct().count();
-                adjustEngramCount(connection, distinctEvents);
+                List<String> distinctEventIds = postings.stream().map(EngramPosting::eventId).distinct().toList();
+                int claimed = insertIndexedEventMarkers(connection, distinctEventIds);
+                if (claimed > 0) {
+                    adjustEngramCount(connection, claimed);
+                }
             }
         });
         if (units != null) {
@@ -581,11 +585,48 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
     }
 
     @Override
+    public boolean upsertIncrementalForEvent(
+            String eventId,
+            List<MemoryUnit> units,
+            List<Synapse> synapses,
+            List<EngramPosting> postings
+    ) throws IOException {
+        if (eventId == null || eventId.isBlank()) {
+            return false;
+        }
+        List<MemoryUnit> committedUnits = new ArrayList<>();
+        boolean won = PostgresJdbc.inTransaction(dataSource, "原子增量写入 PostgreSQL 稀疏联想索引失败", connection -> {
+            // 1. Acquire FOR SHARE row lock on memory_events and reject if deleted or missing (prevents P0-2 resurrection)
+            if (!lockActiveEventForShare(connection, eventId)) {
+                return false;
+            }
+            // 2. Atomically claim (namespace, event_id) across all JVMs/processes (prevents P0-1 double-counting)
+            if (!claimEventIndexing(connection, eventId)) {
+                return false;
+            }
+            // 3. Atomically increment unit doc_freq (+1) in deterministic order and capture canonical DB unit IDs
+            Map<String, String> resolvedUnitIds = upsertUnitsAtomicIncrement(connection, units, committedUnits);
+            List<Synapse> remappedSynapses = remapSynapses(synapses, resolvedUnitIds);
+            List<EngramPosting> remappedPostings = remapPostings(postings, resolvedUnitIds);
+
+            upsertSynapsesAtomicIncrement(connection, remappedSynapses);
+            upsertPostings(connection, remappedPostings);
+            adjustEngramCount(connection, 1L);
+            return true;
+        });
+        if (won) {
+            committedUnits.forEach(this::cacheUnit);
+            invalidateCountCache();
+        }
+        return won;
+    }
+
+    @Override
     public boolean hasEngram(String eventId) throws IOException {
         if (eventId == null || eventId.isBlank()) {
             return false;
         }
-        String sql = "SELECT 1 FROM assoc_engram_postings WHERE namespace = ? AND event_id = ? LIMIT 1";
+        String sql = "SELECT 1 FROM assoc_indexed_events WHERE namespace = ? AND event_id = ? LIMIT 1";
         try (Connection connection = dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, namespace);
@@ -594,7 +635,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 return rs.next();
             }
         } catch (SQLException e) {
-            throw new IOException("检查 assoc_engram_postings 幂等性失败: " + e.getMessage(), e);
+            throw new IOException("检查 assoc_indexed_events 幂等性失败: " + e.getMessage(), e);
         }
     }
 
@@ -603,17 +644,29 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
         if (eventId == null || eventId.isBlank()) {
             return;
         }
-        String sql = "DELETE FROM assoc_engram_postings WHERE namespace = ? AND event_id = ?";
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setString(1, namespace);
-            ps.setString(2, eventId);
-            if (ps.executeUpdate() > 0) {
-                adjustEngramCount(connection, -1L);
-                invalidateCountCache();
+        boolean deletedAny = PostgresJdbc.inTransaction(dataSource, "删除 assoc_engram_postings 失败", connection -> {
+            int deletedPostings;
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "DELETE FROM assoc_engram_postings WHERE namespace = ? AND event_id = ?")) {
+                ps.setString(1, namespace);
+                ps.setString(2, eventId);
+                deletedPostings = ps.executeUpdate();
             }
-        } catch (SQLException e) {
-            throw new IOException("删除 assoc_engram_postings 失败: " + e.getMessage(), e);
+            int deletedMarker;
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "DELETE FROM assoc_indexed_events WHERE namespace = ? AND event_id = ?")) {
+                ps.setString(1, namespace);
+                ps.setString(2, eventId);
+                deletedMarker = ps.executeUpdate();
+            }
+            if (deletedPostings > 0 || deletedMarker > 0) {
+                adjustEngramCount(connection, -1L);
+                return true;
+            }
+            return false;
+        });
+        if (deletedAny) {
+            invalidateCountCache();
         }
     }
 
@@ -624,12 +677,16 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             List<EngramPosting> postings
     ) throws IOException {
         PostgresJdbc.inTransactionVoid(dataSource, "重建 PostgreSQL 稀疏联想索引失败", connection -> {
-            try (PreparedStatement delPostings = connection.prepareStatement(
-                    "DELETE FROM assoc_engram_postings WHERE namespace = ?");
+            try (PreparedStatement delMarkers = connection.prepareStatement(
+                    "DELETE FROM assoc_indexed_events WHERE namespace = ?");
+                 PreparedStatement delPostings = connection.prepareStatement(
+                         "DELETE FROM assoc_engram_postings WHERE namespace = ?");
                  PreparedStatement delSynapses = connection.prepareStatement(
                          "DELETE FROM assoc_synapses WHERE namespace = ?");
                  PreparedStatement delUnits = connection.prepareStatement(
                          "DELETE FROM assoc_units WHERE namespace = ?")) {
+                delMarkers.setString(1, namespace);
+                delMarkers.executeUpdate();
                 delPostings.setString(1, namespace);
                 delPostings.executeUpdate();
                 delSynapses.setString(1, namespace);
@@ -640,8 +697,11 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             upsertUnits(connection, units);
             upsertSynapses(connection, synapses);
             upsertPostings(connection, postings);
-            long distinctEvents = postings == null ? 0L : postings.stream().map(EngramPosting::eventId).distinct().count();
-            setEngramCount(connection, distinctEvents);
+            List<String> distinctEventIds = postings == null
+                    ? List.of()
+                    : postings.stream().map(EngramPosting::eventId).distinct().toList();
+            insertIndexedEventMarkers(connection, distinctEventIds);
+            setEngramCount(connection, distinctEventIds.size());
         });
         unitByIdCache.clear();
         if (units != null) {
@@ -826,22 +886,32 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
 
     @Override
     public int pruneDeletedEventPostings(Set<String> activeEventIds) throws IOException {
-        String sql = "DELETE FROM assoc_engram_postings p "
-                + "WHERE p.namespace = ? AND NOT EXISTS ("
-                + "  SELECT 1 FROM memory_events e "
-                + "  WHERE e.id = p.event_id AND e.namespace = p.namespace AND NOT e.deleted"
-                + ")";
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setString(1, namespace);
-            int deleted = ps.executeUpdate();
-            if (deleted > 0) {
-                invalidateCountCache();
+        int deleted = PostgresJdbc.inTransaction(dataSource, "清理已删除事件的 assoc_engram_postings 失败", connection -> {
+            int count;
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "DELETE FROM assoc_engram_postings p "
+                            + "WHERE p.namespace = ? AND NOT EXISTS ("
+                            + "  SELECT 1 FROM memory_events e "
+                            + "  WHERE e.id = p.event_id AND e.namespace = p.namespace AND NOT e.deleted"
+                            + ")")) {
+                ps.setString(1, namespace);
+                count = ps.executeUpdate();
             }
-            return deleted;
-        } catch (SQLException e) {
-            throw new IOException("清理已删除事件的 assoc_engram_postings 失败: " + e.getMessage(), e);
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "DELETE FROM assoc_indexed_events i "
+                            + "WHERE i.namespace = ? AND NOT EXISTS ("
+                            + "  SELECT 1 FROM memory_events e "
+                            + "  WHERE e.id = i.event_id AND e.namespace = i.namespace AND NOT e.deleted"
+                            + ")")) {
+                ps.setString(1, namespace);
+                ps.executeUpdate();
+            }
+            return count;
+        });
+        if (deleted > 0) {
+            invalidateCountCache();
         }
+        return deleted;
     }
 
     @Override
@@ -986,7 +1056,9 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 + "), 0) "
                 + "WHERE u.namespace = ?";
         String syncCountSql = "INSERT INTO assoc_compaction_state (namespace, last_compacted_at, runs_count, engram_count) "
-                + "VALUES (?, NOW(), 0, (SELECT COUNT(*) FROM memory_events WHERE namespace = ? AND NOT deleted)) "
+                + "VALUES (?, NOW(), 0, (SELECT COUNT(*) FROM assoc_indexed_events i "
+                + "JOIN memory_events e ON e.id = i.event_id AND e.namespace = i.namespace "
+                + "WHERE i.namespace = ? AND NOT e.deleted)) "
                 + "ON CONFLICT (namespace) DO UPDATE SET "
                 + "  engram_count = EXCLUDED.engram_count";
         try (Connection connection = dataSource.getConnection()) {
@@ -1004,6 +1076,157 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
         } catch (SQLException e) {
             throw new IOException("更新 assoc_units 出度统计失败: " + e.getMessage(), e);
         }
+    }
+
+    private boolean lockActiveEventForShare(Connection connection, String eventId) throws SQLException {
+        String sql = "SELECT deleted FROM memory_events WHERE namespace = ? AND id = ? FOR SHARE";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setString(2, eventId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && !rs.getBoolean("deleted");
+            }
+        }
+    }
+
+    private boolean claimEventIndexing(Connection connection, String eventId) throws SQLException {
+        String sql = "INSERT INTO assoc_indexed_events (namespace, event_id) VALUES (?, ?) "
+                + "ON CONFLICT (namespace, event_id) DO NOTHING RETURNING event_id";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setString(2, eventId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    private int insertIndexedEventMarkers(Connection connection, List<String> eventIds) throws SQLException {
+        if (eventIds == null || eventIds.isEmpty()) {
+            return 0;
+        }
+        int inserted = 0;
+        String sql = "INSERT INTO assoc_indexed_events (namespace, event_id) VALUES (?, ?) "
+                + "ON CONFLICT (namespace, event_id) DO NOTHING";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            for (String eventId : eventIds) {
+                ps.setString(1, namespace);
+                ps.setString(2, eventId);
+                inserted += ps.executeUpdate();
+            }
+        }
+        return inserted;
+    }
+
+    private Map<String, String> upsertUnitsAtomicIncrement(
+            Connection connection,
+            List<MemoryUnit> units,
+            List<MemoryUnit> committedOut
+    ) throws SQLException {
+        if (units == null || units.isEmpty()) {
+            return Map.of();
+        }
+        List<MemoryUnit> sorted = units.stream()
+                .sorted(Comparator.comparing(u -> TextNormalizer.normalize(u.label())))
+                .toList();
+        String sql = "INSERT INTO assoc_units "
+                + "(id, namespace, unit_type, label, normalized_label, doc_freq, activation_count, stability, created_at, last_activated_at) "
+                + "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?) "
+                + "ON CONFLICT (namespace, normalized_label) DO UPDATE SET "
+                + "  unit_type = EXCLUDED.unit_type, "
+                + "  doc_freq = assoc_units.doc_freq + 1, "
+                + "  activation_count = GREATEST(assoc_units.activation_count, EXCLUDED.activation_count), "
+                + "  stability = GREATEST(assoc_units.stability, EXCLUDED.stability), "
+                + "  last_activated_at = GREATEST(assoc_units.last_activated_at, EXCLUDED.last_activated_at) "
+                + "RETURNING id, unit_type, label, doc_freq, activation_count, stability, created_at, last_activated_at";
+        Map<String, String> idMap = new LinkedHashMap<>();
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            for (MemoryUnit unit : sorted) {
+                ps.setString(1, unit.id());
+                ps.setString(2, namespace);
+                ps.setString(3, unit.type().name());
+                ps.setString(4, unit.label());
+                ps.setString(5, TextNormalizer.normalize(unit.label()));
+                ps.setLong(6, unit.activationCount());
+                ps.setDouble(7, unit.stability());
+                ps.setTimestamp(8, Timestamp.from(unit.createdAt()));
+                ps.setTimestamp(9, Timestamp.from(unit.lastActivatedAt()));
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        String canonicalId = rs.getString("id");
+                        idMap.put(unit.id(), canonicalId);
+                        committedOut.add(new MemoryUnit(
+                                canonicalId,
+                                MemoryUnitType.valueOf(rs.getString("unit_type")),
+                                rs.getString("label"),
+                                rs.getLong("doc_freq"),
+                                rs.getLong("activation_count"),
+                                rs.getDouble("stability"),
+                                rs.getTimestamp("created_at").toInstant(),
+                                rs.getTimestamp("last_activated_at").toInstant()
+                        ));
+                    }
+                }
+            }
+        }
+        return idMap;
+    }
+
+    private void upsertSynapsesAtomicIncrement(Connection connection, List<Synapse> synapses) throws SQLException {
+        if (synapses == null || synapses.isEmpty()) {
+            return;
+        }
+        List<Synapse> sorted = synapses.stream()
+                .sorted(Comparator.comparing(Synapse::fromUnitId)
+                        .thenComparing(Synapse::toUnitId)
+                        .thenComparing(Synapse::relationKind))
+                .toList();
+        String sql = "INSERT INTO assoc_synapses "
+                + "(namespace, from_unit_id, to_unit_id, relation_kind, co_count, weight, last_strengthened_at) "
+                + "VALUES (?, ?, ?, ?, 1, ?, ?) "
+                + "ON CONFLICT (namespace, from_unit_id, to_unit_id, relation_kind) DO UPDATE SET "
+                + "  co_count = assoc_synapses.co_count + 1, "
+                + "  weight = EXCLUDED.weight, "
+                + "  last_strengthened_at = GREATEST(assoc_synapses.last_strengthened_at, EXCLUDED.last_strengthened_at)";
+        PostgresJdbc.executeBatch(connection, sql, sorted, (conn, ps, synapse) -> {
+            ps.setString(1, namespace);
+            ps.setString(2, synapse.fromUnitId());
+            ps.setString(3, synapse.toUnitId());
+            ps.setString(4, synapse.relationKind());
+            ps.setDouble(5, synapse.weight());
+            ps.setTimestamp(6, Timestamp.from(synapse.lastStrengthenedAt()));
+        });
+    }
+
+    private static List<Synapse> remapSynapses(List<Synapse> synapses, Map<String, String> idMap) {
+        if (synapses == null || synapses.isEmpty() || idMap.isEmpty()) {
+            return synapses == null ? List.of() : synapses;
+        }
+        List<Synapse> remapped = new ArrayList<>(synapses.size());
+        for (Synapse s : synapses) {
+            String from = idMap.getOrDefault(s.fromUnitId(), s.fromUnitId());
+            String to = idMap.getOrDefault(s.toUnitId(), s.toUnitId());
+            if (!from.equals(to)) {
+                remapped.add(new Synapse(from, to, s.relationKind(), s.weight(), s.coActivationCount(), s.lastStrengthenedAt()));
+            }
+        }
+        return remapped;
+    }
+
+    private static List<EngramPosting> remapPostings(List<EngramPosting> postings, Map<String, String> idMap) {
+        if (postings == null || postings.isEmpty() || idMap.isEmpty()) {
+            return postings == null ? List.of() : postings;
+        }
+        List<EngramPosting> remapped = new ArrayList<>(postings.size());
+        for (EngramPosting p : postings) {
+            remapped.add(new EngramPosting(
+                    idMap.getOrDefault(p.unitId(), p.unitId()),
+                    p.eventId(),
+                    p.strength(),
+                    p.engramNorm()
+            ));
+        }
+        return remapped;
     }
 
     private void upsertUnits(Connection connection, List<MemoryUnit> units) throws SQLException {

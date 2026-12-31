@@ -13,6 +13,7 @@ import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.EngramPosting;
 import com.jinjin.memory.infrastructure.persistence.MemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.MemoryTimelineRepository;
+import com.jinjin.memory.infrastructure.util.EventLockRegistry;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -267,26 +268,46 @@ public class AssociativeConsolidator {
 
             Set<String> batchIds = batch.stream().map(MemoryEvent::id).collect(Collectors.toCollection(LinkedHashSet::new));
 
-            // 2a. Backfill postings for any active event missing associative index entries (idempotent)
+            // 2a. Backfill postings for any active event missing associative index entries (idempotent & delete-safe)
             Map<String, List<EngramPosting>> postingsByEvent = new LinkedHashMap<>(
                     associativeRepository.findPostingsByEventIds(batchIds)
             );
             int backfilled = 0;
             List<String> backfilledIds = new ArrayList<>();
             for (MemoryEvent event : batch) {
-                if (!event.deleted() && !postingsByEvent.containsKey(event.id())) {
-                    associativeEngine.learn(event);
-                    backfilled++;
-                    backfilledIds.add(event.id());
+                if (event.deleted() || postingsByEvent.containsKey(event.id())) {
+                    continue;
+                }
+                synchronized (EventLockRegistry.lockFor(event.id())) {
+                    MemoryEvent fresh = memoryRepository.findByIds(List.of(event.id())).get(event.id());
+                    if (fresh != null && !fresh.deleted()) {
+                        associativeEngine.learn(fresh);
+                        if (associativeRepository.hasEngram(fresh.id())) {
+                            backfilled++;
+                            backfilledIds.add(fresh.id());
+                        }
+                    }
                 }
             }
             if (!backfilledIds.isEmpty()) {
                 postingsByEvent.putAll(associativeRepository.findPostingsByEventIds(backfilledIds));
             }
 
-            // 2b. Backfill missing hierarchical graph TRACE nodes & links (idempotent crash recovery)
+            // 2b. Backfill missing or partial hierarchical graph TRACE nodes & links (idempotent & delete-safe)
             if (graphIndexer != null && !batch.isEmpty()) {
-                int graphBackfilled = graphIndexer.indexMissing(batch);
+                Set<String> incompleteGraphIds = graphIndexer.findIncompleteIds(batch);
+                int graphBackfilled = 0;
+                for (MemoryEvent event : batch) {
+                    if (!incompleteGraphIds.contains(event.id())) {
+                        continue;
+                    }
+                    synchronized (EventLockRegistry.lockFor(event.id())) {
+                        MemoryEvent fresh = memoryRepository.findByIds(List.of(event.id())).get(event.id());
+                        if (fresh != null && !fresh.deleted()) {
+                            graphBackfilled += graphIndexer.indexMissing(List.of(fresh));
+                        }
+                    }
+                }
                 if (graphBackfilled > 0 && onGraphUpdated != null) {
                     onGraphUpdated.run();
                 }
@@ -335,20 +356,14 @@ public class AssociativeConsolidator {
                     };
                     String relKey = prev.id() + "->" + curr.id() + ":" + relType.name();
                     if (!existingRelationKeys.contains(relKey)) {
-                        MemoryEventRelation repaired = new MemoryEventRelation(
-                                "rel-repair-" + prev.id() + "-" + curr.id(),
-                                curr.topicKey(),
-                                prev.id(),
-                                curr.id(),
-                                relType,
-                                Math.min(prev.confidence(), curr.confidence())
-                        );
-                        timelineRepository.append(repaired);
-                        existingRelationKeys.add(relKey);
-                        if (relType == EventRelationType.CORRECTS
-                                || relType == EventRelationType.UPDATES
-                                || relType == EventRelationType.CONFIRMS) {
-                            relevantRelations.add(repaired);
+                        MemoryEventRelation repaired = repairTimelineEdgeIfBothActive(prev, curr, relType);
+                        if (repaired != null) {
+                            existingRelationKeys.add(relKey);
+                            if (relType == EventRelationType.CORRECTS
+                                    || relType == EventRelationType.UPDATES
+                                    || relType == EventRelationType.CONFIRMS) {
+                                relevantRelations.add(repaired);
+                            }
                         }
                     }
                 }
@@ -632,6 +647,37 @@ public class AssociativeConsolidator {
             return TEMPORAL_FORWARD_BOOST;
         }
         return 1.0;
+    }
+
+    private MemoryEventRelation repairTimelineEdgeIfBothActive(
+            MemoryEvent prev,
+            MemoryEvent curr,
+            EventRelationType relType
+    ) throws IOException {
+        Object lockA = EventLockRegistry.lockFor(prev.id());
+        Object lockB = EventLockRegistry.lockFor(curr.id());
+        Object firstLock = System.identityHashCode(lockA) <= System.identityHashCode(lockB) ? lockA : lockB;
+        Object secondLock = firstLock == lockA ? lockB : lockA;
+        synchronized (firstLock) {
+            synchronized (secondLock) {
+                Map<String, MemoryEvent> active = memoryRepository.findByIds(List.of(prev.id(), curr.id()));
+                MemoryEvent freshPrev = active.get(prev.id());
+                MemoryEvent freshCurr = active.get(curr.id());
+                if (freshPrev == null || freshPrev.deleted() || freshCurr == null || freshCurr.deleted()) {
+                    return null;
+                }
+                MemoryEventRelation repaired = new MemoryEventRelation(
+                        "rel-repair-" + freshPrev.id() + "-" + freshCurr.id(),
+                        freshCurr.topicKey(),
+                        freshPrev.id(),
+                        freshCurr.id(),
+                        relType,
+                        Math.min(freshPrev.confidence(), freshCurr.confidence())
+                );
+                timelineRepository.append(repaired);
+                return repaired;
+            }
+        }
     }
 
     private void runBeforeConsolidateHook() {

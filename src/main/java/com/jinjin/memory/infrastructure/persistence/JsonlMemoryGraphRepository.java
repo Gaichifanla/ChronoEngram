@@ -9,8 +9,11 @@ import com.jinjin.memory.infrastructure.util.Json;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 public class JsonlMemoryGraphRepository implements MemoryGraphRepository {
     private final Path nodesFile;
@@ -40,7 +43,30 @@ public class JsonlMemoryGraphRepository implements MemoryGraphRepository {
             return;
         }
         synchronized (ioLock) {
-            JsonlFileStore.appendLines(nodesFile, nodes.stream().map(this::toJsonLine).toList());
+            List<MemoryNode> existing = JsonlFileStore.readLines(nodesFile, this::nodeFromJson);
+            Set<String> existingIds = new LinkedHashSet<>();
+            Set<String> existingLayerLabels = new LinkedHashSet<>();
+            for (MemoryNode n : existing) {
+                existingIds.add(n.id());
+                if (n.layer() != MemoryLayer.TRACE) {
+                    existingLayerLabels.add(n.layer().name() + ":" + n.label());
+                }
+            }
+            List<MemoryNode> toAppend = new ArrayList<>();
+            for (MemoryNode node : nodes) {
+                if (existingIds.contains(node.id())) {
+                    continue;
+                }
+                if (node.layer() != MemoryLayer.TRACE
+                        && !existingLayerLabels.add(node.layer().name() + ":" + node.label())) {
+                    continue;
+                }
+                existingIds.add(node.id());
+                toAppend.add(node);
+            }
+            if (!toAppend.isEmpty()) {
+                JsonlFileStore.appendLines(nodesFile, toAppend.stream().map(this::toJsonLine).toList());
+            }
         }
     }
 
@@ -55,7 +81,21 @@ public class JsonlMemoryGraphRepository implements MemoryGraphRepository {
             return;
         }
         synchronized (ioLock) {
-            JsonlFileStore.appendLines(linksFile, links.stream().map(this::toJsonLine).toList());
+            List<MemoryLink> existing = JsonlFileStore.readLines(linksFile, this::linkFromJson);
+            Set<String> existingKeys = new LinkedHashSet<>();
+            for (MemoryLink l : existing) {
+                existingKeys.add(l.fromNodeId() + "->" + l.toNodeId() + ":" + l.type().name());
+            }
+            List<MemoryLink> toAppend = new ArrayList<>();
+            for (MemoryLink link : links) {
+                String key = link.fromNodeId() + "->" + link.toNodeId() + ":" + link.type().name();
+                if (existingKeys.add(key)) {
+                    toAppend.add(link);
+                }
+            }
+            if (!toAppend.isEmpty()) {
+                JsonlFileStore.appendLines(linksFile, toAppend.stream().map(this::toJsonLine).toList());
+            }
         }
     }
 

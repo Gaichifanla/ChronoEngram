@@ -100,11 +100,11 @@
 
 ### 6.1 写入一致性与故障恢复三大不变式
 
-主表 `memory_events` 是唯一持久真源，时间轴、分层图与稀疏联想均为可重建派生索引，全链路遵循三条硬约束：
+主表 `memory_events` 是唯一持久真源，时间轴、分层图与稀疏联想均为可重建派生索引，全链路在单进程与多进程（独立后台巩固）下均遵循三条硬约束：
 
-1. **索引幂等**：同一 `eventId` 无论被前台补偿、后台巩固还是并发线程重复执行多少次，结果与执行一次严格一致——时间轴按 `(namespace, from_event_id, to_event_id, relation_type)` 唯一约束去重；分层图跳过已有 `TRACE` 并按 `(namespace, from_node_id, to_node_id, link_type)` 唯一约束去重；稀疏联想在按 `eventId` 分段锁内通过 `hasEngram(eventId)` 短路，绝不重复累加 `occurrenceCount` / `coActivationCount` / `engramCount`。
-2. **遗忘不可逆**：`deleteByPrefix` 在同一 `eventId` 互斥锁内立即移除待补偿任务、执行主表软删并清理三类派生索引；待补偿任务仅持有 ID（不缓存旧对象快照），执行前必回查主表最新状态，已删除事件禁止被任何前后台任务重新激活。
-3. **派生索引全可重建**：内存待补偿队列仅为有界热重试缓冲（上限 `4096`）；即使 JVM 崩溃重启导致内存队列清空或任意派生索引损坏，后台巩固器仍可直接从 `memory_events` 水位线或全量主表无损恢复全部三类派生索引。
+1. **跨实例原子幂等**：PostgreSQL 侧通过 `assoc_indexed_events (namespace, event_id)` 唯一认领表配合 `INSERT ... ON CONFLICT DO NOTHING RETURNING` 在单事务内原子竞争索引权，并在同一事务内执行 `doc_freq = doc_freq + 1`、`co_count = co_count + 1` 与 `engram_count` 更新；时间轴按 `uq_memory_event_relations_edge (namespace, from_event_id, to_event_id, relation_type)` 唯一约束去重；分层图将节点与边合并至单事务提交，按 `uq_memory_graph_links_edge` 去重，并通过 `findCompleteTraceIds`（同时校验 TRACE 节点与出边存在）自动检测并修复“节点已落盘但边失败”的部分写入。升级旧库时由 `V3__derived_index_consistency.sql` 先清理历史重复边、再建唯一约束并回填 `assoc_indexed_events`。
+2. **并发遗忘不可逆**：`deleteByPrefix` 在单机 `EventLockRegistry` 分段互斥锁内立即移除待补偿任务、执行主表软删并清理三类派生索引；跨进程场景下，PostgreSQL 所有派生索引写入（联想、分层图、时间轴）都在事务内对 `memory_events` 对应主表行执行 `SELECT ... FOR SHARE` 行锁校验，与 `softDelete` 的行级排他更新天然互斥，即使后台巩固持有删除前的旧事件快照也无法复活已删除事件。
+3. **派生索引全可重建**：内存待补偿队列仅为有界热重试缓冲（上限 `4096`）；即使 JVM 崩溃重启导致内存队列清空或任意派生索引发生完整/部分损坏，后台巩固器仍可直接从 `memory_events` 水位线或全量主表无损恢复全部三类派生索引；且分层图增量写入按需批量查询上层节点，不再扫描全图。
 
 ---
 

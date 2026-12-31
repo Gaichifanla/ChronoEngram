@@ -307,6 +307,21 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
     }
 
     @Override
+    public synchronized boolean upsertIncrementalForEvent(
+            String eventId,
+            List<MemoryUnit> units,
+            List<Synapse> synapses,
+            List<EngramPosting> postings
+    ) throws IOException {
+        ensureLoaded();
+        if (eventId == null || eventId.isBlank() || unitIdsByEvent.containsKey(eventId)) {
+            return false;
+        }
+        upsertIncremental(units, synapses, postings);
+        return true;
+    }
+
+    @Override
     public synchronized void deletePostingsForEvent(String eventId) throws IOException {
         ensureLoaded();
         if (eventId == null || eventId.isBlank()) {

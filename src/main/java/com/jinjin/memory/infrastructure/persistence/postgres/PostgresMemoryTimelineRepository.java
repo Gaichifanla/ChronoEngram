@@ -63,13 +63,44 @@ public class PostgresMemoryTimelineRepository implements MemoryTimelineRepositor
 
     @Override
     public void append(MemoryEventRelation relation) throws IOException {
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement ps = connection.prepareStatement(INSERT_SQL)) {
-            bind(ps, relation);
-            ps.executeUpdate();
-        } catch (SQLException e) {
-            throw new IOException("写入 PostgreSQL memory_event_relations 失败: " + e.getMessage(), e);
+        if (relation == null) {
+            return;
         }
+        PostgresJdbc.inTransactionVoid(dataSource, "写入 PostgreSQL memory_event_relations 失败", connection -> {
+            if (!bothEventsActiveForShare(connection, relation.fromEventId(), relation.toEventId())) {
+                return;
+            }
+            try (PreparedStatement ps = connection.prepareStatement(INSERT_SQL)) {
+                bind(ps, relation);
+                ps.executeUpdate();
+            }
+        });
+    }
+
+    private boolean bothEventsActiveForShare(Connection connection, String fromId, String toId) throws SQLException {
+        if (fromId == null || toId == null || fromId.isBlank() || toId.isBlank() || fromId.equals(toId)) {
+            return false;
+        }
+        String first = fromId.compareTo(toId) <= 0 ? fromId : toId;
+        String second = fromId.compareTo(toId) <= 0 ? toId : fromId;
+        String sql = "SELECT id, deleted FROM memory_events "
+                + "WHERE namespace = ? AND id IN (?, ?) "
+                + "ORDER BY id ASC FOR SHARE";
+        int activeCount = 0;
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setString(2, first);
+            ps.setString(3, second);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    if (rs.getBoolean("deleted")) {
+                        return false;
+                    }
+                    activeCount++;
+                }
+            }
+        }
+        return activeCount == 2;
     }
 
     @Override

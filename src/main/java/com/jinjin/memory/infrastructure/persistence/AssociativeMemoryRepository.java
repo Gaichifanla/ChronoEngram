@@ -107,6 +107,24 @@ public interface AssociativeMemoryRepository {
             List<EngramPosting> postings
     ) throws IOException;
 
+    /**
+     * Atomically claims indexing ownership for an active (non-deleted) event and applies
+     * incremental units, synapses, and postings inside a single transaction.
+     * Returns true if this caller won the claim; false if already indexed or soft-deleted.
+     */
+    default boolean upsertIncrementalForEvent(
+            String eventId,
+            List<MemoryUnit> units,
+            List<Synapse> synapses,
+            List<EngramPosting> postings
+    ) throws IOException {
+        if (eventId == null || eventId.isBlank() || hasEngram(eventId)) {
+            return false;
+        }
+        upsertIncremental(units, synapses, postings);
+        return true;
+    }
+
     void deletePostingsForEvent(String eventId) throws IOException;
 
     void replaceAll(

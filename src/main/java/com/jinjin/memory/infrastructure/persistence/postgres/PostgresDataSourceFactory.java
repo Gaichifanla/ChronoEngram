@@ -19,7 +19,8 @@ public final class PostgresDataSourceFactory {
     private static final String SCHEMA_RESOURCE = "/db/V1__init_schema.sql";
     private static final List<String> SCHEMA_RESOURCES = List.of(
             "/db/V1__init_schema.sql",
-            "/db/V2__associative_schema.sql"
+            "/db/V2__associative_schema.sql",
+            "/db/V3__derived_index_consistency.sql"
     );
 
     private PostgresDataSourceFactory() {

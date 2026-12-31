@@ -15,8 +15,10 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -169,6 +171,77 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
     }
 
     @Override
+    public void appendNodesAndLinks(List<MemoryNode> nodes, List<MemoryLink> links) throws IOException {
+        boolean hasNodes = nodes != null && !nodes.isEmpty();
+        boolean hasLinks = links != null && !links.isEmpty();
+        if (!hasNodes && !hasLinks) {
+            return;
+        }
+        PostgresJdbc.inTransactionVoid(dataSource, "原子写入 PostgreSQL 分层图节点与边失败", connection -> {
+            // Collect all referenced TRACE event IDs (from TRACE nodes or DERIVED_FROM links)
+            Set<String> traceEventIds = new LinkedHashSet<>();
+            if (hasNodes) {
+                for (MemoryNode node : nodes) {
+                    if (node.layer() == MemoryLayer.TRACE) {
+                        traceEventIds.add(node.id());
+                    }
+                }
+            }
+            if (hasLinks) {
+                for (MemoryLink link : links) {
+                    if (link.type() == MemoryLinkType.DERIVED_FROM) {
+                        traceEventIds.add(link.fromNodeId());
+                    }
+                }
+            }
+
+            // Lock referenced primary events FOR SHARE so concurrent soft-delete cannot race with graph indexing
+            Set<String> activeEventIds = traceEventIds.isEmpty()
+                    ? Set.of()
+                    : lockActiveEventIdsForShare(connection, traceEventIds);
+
+            List<MemoryNode> allowedNodes = hasNodes
+                    ? nodes.stream()
+                    .filter(n -> n.layer() != MemoryLayer.TRACE || activeEventIds.contains(n.id()))
+                    .toList()
+                    : List.of();
+            List<MemoryLink> allowedLinks = hasLinks
+                    ? links.stream()
+                    .filter(l -> l.type() != MemoryLinkType.DERIVED_FROM || activeEventIds.contains(l.fromNodeId()))
+                    .toList()
+                    : List.of();
+
+            if (!allowedNodes.isEmpty()) {
+                PostgresJdbc.executeBatch(connection, UPSERT_NODE_SQL, allowedNodes, this::bindNode);
+            }
+            if (!allowedLinks.isEmpty()) {
+                PostgresJdbc.executeBatch(connection, UPSERT_LINK_SQL, allowedLinks,
+                        (conn, ps, link) -> bindLink(ps, link));
+            }
+        });
+    }
+
+    private Set<String> lockActiveEventIdsForShare(Connection connection, Set<String> eventIds) throws SQLException {
+        List<String> sorted = eventIds.stream().sorted().toList();
+        String sql = "SELECT id, deleted FROM memory_events "
+                + "WHERE namespace = ? AND id = ANY(?) "
+                + "ORDER BY id ASC FOR SHARE";
+        Set<String> active = new LinkedHashSet<>();
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setArray(2, PostgresJdbc.toVarcharArray(connection, sorted));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    if (!rs.getBoolean("deleted")) {
+                        active.add(rs.getString("id"));
+                    }
+                }
+            }
+        }
+        return active;
+    }
+
+    @Override
     public Set<String> findExistingTraceIds(Collection<String> eventIds) throws IOException {
         if (eventIds == null || eventIds.isEmpty()) {
             return Set.of();
@@ -187,6 +260,61 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
             return found;
         } catch (SQLException e) {
             throw new IOException("查询 PostgreSQL TRACE 节点失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public Set<String> findCompleteTraceIds(Collection<String> eventIds) throws IOException {
+        if (eventIds == null || eventIds.isEmpty()) {
+            return Set.of();
+        }
+        String sql = "SELECT n.id FROM memory_graph_nodes n "
+                + "WHERE n.namespace = ? AND n.layer = 'TRACE' AND n.id = ANY(?) "
+                + "AND EXISTS ("
+                + "  SELECT 1 FROM memory_graph_links l "
+                + "  WHERE l.namespace = n.namespace AND l.from_node_id = n.id"
+                + ")";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setArray(2, PostgresJdbc.toVarcharArray(connection, eventIds));
+            Set<String> found = new LinkedHashSet<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    found.add(rs.getString("id"));
+                }
+            }
+            return found;
+        } catch (SQLException e) {
+            throw new IOException("查询 PostgreSQL 完整 TRACE 节点失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public Map<String, MemoryNode> findNodesByLayerAndLabels(Map<MemoryLayer, Set<String>> labelsByLayer) throws IOException {
+        if (labelsByLayer == null || labelsByLayer.isEmpty()) {
+            return Map.of();
+        }
+        String sql = "SELECT id, layer, label, summary, content, keywords, entities, confidence, importance,"
+                + " created_at, updated_at, last_activated_at, activation_count"
+                + " FROM memory_graph_nodes WHERE namespace = ? AND layer = ? AND label = ANY(?)";
+        Map<String, MemoryNode> result = new LinkedHashMap<>();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            for (Map.Entry<MemoryLayer, Set<String>> entry : labelsByLayer.entrySet()) {
+                if (entry.getValue() == null || entry.getValue().isEmpty()) {
+                    continue;
+                }
+                ps.setString(1, namespace);
+                ps.setString(2, entry.getKey().name());
+                ps.setArray(3, PostgresJdbc.toTextArray(connection, entry.getValue()));
+                for (MemoryNode node : readNodes(ps)) {
+                    result.putIfAbsent(node.layer().name() + ":" + node.label(), node);
+                }
+            }
+            return result;
+        } catch (SQLException e) {
+            throw new IOException("按层级和标签批量查询 PostgreSQL memory_graph_nodes 失败: " + e.getMessage(), e);
         }
     }
 

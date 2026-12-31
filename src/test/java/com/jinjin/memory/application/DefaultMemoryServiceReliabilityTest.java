@@ -22,6 +22,7 @@ import com.jinjin.memory.infrastructure.persistence.JsonlMemoryGraphRepository;
 import com.jinjin.memory.infrastructure.persistence.JsonlMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository;
 import com.jinjin.memory.infrastructure.persistence.MemoryGraphRepository;
+import com.jinjin.memory.infrastructure.persistence.MemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.MemoryTimelineRepository;
 import com.jinjin.memory.infrastructure.recall.AssociativeRetriever;
 import com.jinjin.memory.infrastructure.recall.HybridRecallPipeline;
@@ -391,6 +392,85 @@ class DefaultMemoryServiceReliabilityTest {
         assertEquals("crash-2", pack.selectedMemories().getFirst().eventId());
     }
 
+    @Test
+    void partialGraphWriteNodesSucceedLinksFailHealsOnRepairAndConsolidation(@TempDir Path tempDir) throws IOException {
+        AtomicBoolean failTimeline = new AtomicBoolean(false);
+        AtomicBoolean failGraphNodes = new AtomicBoolean(false);
+        AtomicBoolean failGraphLinks = new AtomicBoolean(false);
+        AtomicBoolean failAssociative = new AtomicBoolean(false);
+        ServiceFixture fixture = createFixture(tempDir, failTimeline, failGraphNodes, failGraphLinks, failAssociative);
+
+        // Inject fault ONLY on graph link append: TRACE/CONCEPT/THEME/SCHEMA nodes succeed, links fail!
+        failGraphLinks.set(true);
+        MemoryEvent e1 = fixture.service.add(new AddMemoryRequest(
+                "订单服务启用分布式链路追踪。", "链路追踪改造", EventType.OBSERVATION, List.of("订单服务", "链路追踪"), "user"
+        ));
+
+        // Verify partial failure state: TRACE node landed, links = 0, repair queued
+        assertEquals(1, fixture.graphRepo.findExistingTraceIds(List.of(e1.id())).size(),
+                "TRACE node must exist after nodes-succeed/links-fail fault");
+        assertTrue(fixture.graphRepo.loadLinks().isEmpty(),
+                "Graph links must be empty while link fault is active");
+        assertTrue(fixture.graphRepo.findCompleteTraceIds(List.of(e1.id())).isEmpty(),
+                "Partial TRACE node without links must NOT be considered complete");
+        assertEquals(1, fixture.service.pendingIndexRepairCount());
+
+        // Recover link fault and run foreground repair + background Minor/Major consolidation
+        failGraphLinks.set(false);
+        fixture.service.repairPendingIndexes();
+        fixture.consolidator.consolidateMinor();
+        fixture.consolidator.consolidateMajor();
+
+        assertEquals(0, fixture.service.pendingIndexRepairCount());
+        long traceCount = fixture.graphRepo.loadNodes().stream()
+                .filter(n -> n.layer() == MemoryLayer.TRACE && n.id().equals(e1.id()))
+                .count();
+        assertEquals(1L, traceCount, "Partial-write repair must not duplicate the existing TRACE node");
+        assertTrue(fixture.graphRepo.loadLinks().stream().anyMatch(l -> l.fromNodeId().equals(e1.id())),
+                "Missing outgoing links from TRACE node must be fully restored");
+        assertTrue(fixture.graphRepo.findCompleteTraceIds(List.of(e1.id())).contains(e1.id()),
+                "TRACE node must now be reported as complete");
+    }
+
+    @Test
+    void backgroundConsolidationWithStaleSnapshotDoesNotResurrectDeletedEvent(@TempDir Path tempDir) throws IOException {
+        ServiceFixture fixture = createFixture(tempDir, new AtomicBoolean(false), new AtomicBoolean(false),
+                new AtomicBoolean(false), new AtomicBoolean(false));
+
+        Instant t1 = Instant.parse("2026-12-20T12:00:00Z");
+        MemoryEvent staleEvent = event("stale-del-1", "机密凭据", EventType.OBSERVATION,
+                "临时测试密钥需要立即销毁。", List.of("临时密钥"), List.of(), "user", t1, t1);
+        fixture.memoryRepo.append(staleEvent);
+
+        // Wrap memoryRepo so findLearnedAfter deletes the event RIGHT AFTER returning the stale active snapshot!
+        MemoryRepository raceRepo = new MemoryRepository() {
+            @Override public void append(MemoryEvent record) throws IOException { fixture.memoryRepo.append(record); }
+            @Override public void appendAll(List<MemoryEvent> records) throws IOException { fixture.memoryRepo.appendAll(records); }
+            @Override public List<MemoryEvent> load() throws IOException { return fixture.memoryRepo.load(); }
+            @Override public void rewrite(List<MemoryEvent> records) throws IOException { fixture.memoryRepo.rewrite(records); }
+            @Override public List<MemoryEvent> findLearnedAfter(Instant watermark, int limit) throws IOException {
+                List<MemoryEvent> snapshot = fixture.memoryRepo.findLearnedAfter(watermark, limit);
+                // Simulate user deleting the event concurrently right after background consolidator loaded the batch
+                fixture.service.deleteByPrefix(staleEvent.id());
+                return snapshot;
+            }
+        };
+
+        AssociativeConsolidator racingConsolidator = new AssociativeConsolidator(
+                "test-ns", raceRepo, fixture.timelineRepo, fixture.assocRepo, fixture.assocEngine,
+                fixture.indexer, fixture.recallEngine::invalidate
+        );
+        racingConsolidator.consolidateMinor();
+
+        assertTrue(fixture.service.list().isEmpty(), "Primary event must remain soft-deleted");
+        assertFalse(fixture.assocRepo.hasEngram(staleEvent.id()),
+                "Stale snapshot in background consolidator must NOT resurrect associative postings");
+        assertTrue(fixture.graphRepo.findExistingTraceIds(List.of(staleEvent.id())).isEmpty(),
+                "Stale snapshot in background consolidator must NOT resurrect graph TRACE node");
+        assertTrue(fixture.timelineRepo.loadRelations().isEmpty(),
+                "Stale snapshot in background consolidator must NOT resurrect timeline relations");
+    }
+
     private record ServiceFixture(
             DefaultMemoryService service,
             JsonlMemoryRepository memoryRepo,
@@ -410,6 +490,16 @@ class DefaultMemoryServiceReliabilityTest {
             AtomicBoolean failGraph,
             AtomicBoolean failAssociative
     ) throws IOException {
+        return createFixture(dir, failTimeline, failGraph, failGraph, failAssociative);
+    }
+
+    private static ServiceFixture createFixture(
+            Path dir,
+            AtomicBoolean failTimeline,
+            AtomicBoolean failGraphNodes,
+            AtomicBoolean failGraphLinks,
+            AtomicBoolean failAssociative
+    ) throws IOException {
         JsonlMemoryRepository memoryRepo = new JsonlMemoryRepository(dir.resolve("memories.jsonl"));
         JsonlMemoryGraphRepository rawGraphRepo = new JsonlMemoryGraphRepository(dir.resolve("graph"));
         MemoryGraphRepository faultGraphRepo = new MemoryGraphRepository() {
@@ -418,14 +508,14 @@ class DefaultMemoryServiceReliabilityTest {
             }
             @Override public void appendNode(MemoryNode node) throws IOException { appendNodes(List.of(node)); }
             @Override public void appendNodes(List<MemoryNode> nodes) throws IOException {
-                if (failGraph.get()) {
+                if (failGraphNodes.get()) {
                     throw new IOException("Injected graph write failure");
                 }
                 rawGraphRepo.appendNodes(nodes);
             }
             @Override public void appendLink(MemoryLink link) throws IOException { appendLinks(List.of(link)); }
             @Override public void appendLinks(List<MemoryLink> links) throws IOException {
-                if (failGraph.get()) {
+                if (failGraphLinks.get()) {
                     throw new IOException("Injected graph link failure");
                 }
                 rawGraphRepo.appendLinks(links);

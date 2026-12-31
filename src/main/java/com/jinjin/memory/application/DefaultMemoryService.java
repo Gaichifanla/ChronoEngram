@@ -39,6 +39,7 @@ import com.jinjin.memory.infrastructure.semantic.SemanticEnricher;
 import com.jinjin.memory.infrastructure.semantic.SemanticServiceClient;
 import com.jinjin.memory.infrastructure.semantic.SemanticUnderstanding;
 import com.jinjin.memory.infrastructure.tagging.AutoTagger;
+import com.jinjin.memory.infrastructure.util.EventLockRegistry;
 import com.jinjin.memory.infrastructure.util.SnowflakeIdGenerator;
 import com.jinjin.memory.infrastructure.util.TitleGenerator;
 import com.jinjin.memory.infrastructure.util.TextNormalizer;
@@ -69,7 +70,6 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     static final long DUPLICATE_RETRY_WINDOW_SECONDS = 5L;
     static final Duration DUPLICATE_RETRY_WINDOW = Duration.ofSeconds(DUPLICATE_RETRY_WINDOW_SECONDS);
     static final int MAX_PENDING_INDEX_REPAIRS = 4096;
-    private static final int EVENT_LOCK_STRIPES = 64;
 
     private record PendingIndexRepair(
             String eventId,
@@ -99,7 +99,6 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     private final AutoTagger fallbackTagger = new AutoTagger();
     private final SnowflakeIdGenerator idGenerator;
     private final ConcurrentHashMap<String, PendingIndexRepair> pendingIndexRepairs = new ConcurrentHashMap<>();
-    private final Object[] eventLocks = createEventLocks();
 
     private KeywordIndex keywordIndex = new KeywordIndex(Map.of());
 
@@ -390,16 +389,8 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         }
     }
 
-    private Object eventLock(String eventId) {
-        return eventLocks[Math.floorMod(eventId.hashCode(), eventLocks.length)];
-    }
-
-    private static Object[] createEventLocks() {
-        Object[] locks = new Object[EVENT_LOCK_STRIPES];
-        for (int i = 0; i < locks.length; i++) {
-            locks[i] = new Object();
-        }
-        return locks;
+    private static Object eventLock(String eventId) {
+        return EventLockRegistry.lockFor(eventId);
     }
 
     /**
