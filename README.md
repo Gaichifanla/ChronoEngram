@@ -30,7 +30,7 @@ ChronoEngram（时忆）是一个**数据库原生的无损长期记忆存储与
 ChronoEngram/
 ├── pom.xml                          # 核心引擎模块（chrono-engram，Java 21）
 ├── src/main/java/                   # 领域模型、稀疏联想引擎、LSM 巩固器、压测套件、PG/JSONL 持久化、CLI
-├── src/main/resources/db/           # PostgreSQL 16 Schema（V1__init_schema.sql + V2__associative_schema.sql）
+├── src/main/resources/db/           # PostgreSQL 16 版本化迁移（V1~V4，由 chrono_schema_migrations 追踪）
 ├── mcp-server/                      # 独立 MCP stdio 服务端（6 个记忆工具，支持打包为可执行 fat jar）
 ├── web-console/                     # JDK 21 HttpServer REST API + React 18 / Ant Design 5 可视化控制台
 ├── semantic-service/                # 可选 Python 本地语义侧车（默认关闭，按需开启）
@@ -60,7 +60,7 @@ mvn -f web-console/pom.xml test-compile
 docker compose up -d
 ```
 
-> 默认创建数据库 `chrono_engram`（用户 `chrono` / 密码 `chrono_dev`），并自动初始化 `V1__init_schema.sql` 与 `V2__associative_schema.sql`。
+> 默认创建数据库 `chrono_engram`（用户 `chrono` / 密码 `chrono_dev`），并按顺序自动初始化 `V1`–`V4` 迁移脚本（应用启动时由 `chrono_schema_migrations` 仅执行未应用的版本，避免大表重复扫描）。
 > 如不想起数据库，可设置 `CHRONO_STORAGE=jsonl` 零依赖本地运行。
 
 ### 3. 启动交互式终端（CLI）

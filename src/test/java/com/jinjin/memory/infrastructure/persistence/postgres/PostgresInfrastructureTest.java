@@ -98,6 +98,13 @@ class PostgresInfrastructureTest {
         assertTrue(dedupLinkIdx >= 0 && uqLinkIdx > dedupLinkIdx, "Must deduplicate graph links before unique index");
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS assoc_indexed_events")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("INSERT INTO assoc_indexed_events")));
+
+        String v4Sql = PostgresDataSourceFactory.loadSchemaSql("/db/V4__graph_semantic_uniqueness.sql");
+        List<String> v4Statements = PostgresDataSourceFactory.splitSqlStatements(v4Sql);
+        int deleteDupsIdx = indexOfContaining(v4Statements, "DELETE FROM memory_graph_nodes");
+        int uqNodeIdx = indexOfContaining(v4Statements, "uq_memory_graph_semantic_node");
+        assertTrue(deleteDupsIdx >= 0 && uqNodeIdx > deleteDupsIdx,
+                "V4 must merge duplicate semantic nodes before creating partial unique index");
     }
 
     private static int indexOfContaining(List<String> statements, String needle) {

@@ -70,36 +70,65 @@ public class MemoryIndexer {
     }
 
     /**
-     * Returns IDs of active events that do not yet have BOTH a TRACE node and outgoing graph links.
+     * Returns IDs of active events that are missing a TRACE node OR have fewer outgoing DERIVED_FROM links
+     * than expected for their concept + entity set (detects partial link corruption such as 1 of 2 links deleted).
      */
     public Set<String> findIncompleteIds(List<MemoryEvent> records) throws IOException {
         if (records == null || records.isEmpty()) {
             return Set.of();
         }
+        List<MemoryEvent> active = new ArrayList<>();
         List<String> activeIds = new ArrayList<>();
         for (MemoryEvent record : records) {
             if (record != null && !record.deleted() && record.id() != null && !record.id().isBlank()) {
+                active.add(record);
                 activeIds.add(record.id());
             }
         }
-        if (activeIds.isEmpty()) {
+        if (active.isEmpty()) {
             return Set.of();
         }
-        Set<String> complete = repository.findCompleteTraceIds(activeIds);
+        Set<String> existingTraceIds = repository.findExistingTraceIds(activeIds);
+        Map<String, Integer> outgoingCounts = repository.countOutgoingDerivedLinks(activeIds);
         Set<String> incomplete = new LinkedHashSet<>();
-        for (String id : activeIds) {
-            if (!complete.contains(id)) {
-                incomplete.add(id);
+        for (MemoryEvent record : active) {
+            int expected = expectedDerivedLinkCount(record);
+            int actual = outgoingCounts.getOrDefault(record.id(), 0);
+            if (!existingTraceIds.contains(record.id()) || actual < expected) {
+                incomplete.add(record.id());
             }
         }
         return incomplete;
     }
 
     /**
-     * Idempotently indexes active events that do not yet have BOTH a TRACE node and outgoing graph links.
-     * Uses targeted batch node lookups (O(k) w.r.t. batch size, avoiding full-graph scans) and commits
-     * nodes + links atomically via {@link MemoryGraphRepository#appendNodesAndLinks}.
-     * Partial writes where nodes succeeded and links failed are automatically detected and repaired.
+     * Queries the underlying graph repository for active event IDs suspected of missing or partially damaged
+     * graph entries (used by post-watermark maintenance / Major consolidation).
+     */
+    public List<String> findSuspectIncompleteEventIds(int limit) throws IOException {
+        return repository.findSuspectIncompleteGraphEventIds(limit);
+    }
+
+    int expectedDerivedLinkCount(MemoryEvent record) {
+        String concept = normalizeLabel(conceptLabel(record));
+        Set<String> targets = new LinkedHashSet<>();
+        targets.add(concept);
+        if (record.entities() != null) {
+            for (String entity : record.entities()) {
+                String normalized = normalizeLabel(entity);
+                if (!normalized.equals(concept)) {
+                    targets.add(normalized);
+                }
+            }
+        }
+        return targets.size();
+    }
+
+    /**
+     * Idempotently indexes active events that do not yet have BOTH a TRACE node and their full set of
+     * outgoing DERIVED_FROM links. Uses targeted batch node lookups (O(k) w.r.t. batch size, avoiding
+     * full-graph scans) and commits nodes + links atomically via {@link MemoryGraphRepository#appendNodesAndLinks}.
+     * Partial writes or partial edge corruption (e.g. 1 of 2 links deleted) are automatically detected and repaired.
      */
     public synchronized int indexMissing(List<MemoryEvent> records) throws IOException {
         if (records == null || records.isEmpty()) {
@@ -117,18 +146,17 @@ public class MemoryIndexer {
             return 0;
         }
 
-        Set<String> completeTraceIds = new LinkedHashSet<>(repository.findCompleteTraceIds(activeIds));
+        Set<String> existingTraceIds = new LinkedHashSet<>(repository.findExistingTraceIds(activeIds));
+        Map<String, Integer> outgoingCounts = repository.countOutgoingDerivedLinks(activeIds);
         List<MemoryEvent> missing = active.stream()
-                .filter(record -> !completeTraceIds.contains(record.id()))
+                .filter(record -> !existingTraceIds.contains(record.id())
+                        || outgoingCounts.getOrDefault(record.id(), 0) < expectedDerivedLinkCount(record))
                 .toList();
         if (missing.isEmpty()) {
             return 0;
         }
 
-        // Targeted lookup of existing TRACE nodes (for partial-write recovery) and only the needed upper-layer nodes
-        List<String> missingIds = missing.stream().map(MemoryEvent::id).toList();
-        Set<String> existingTraceIds = new LinkedHashSet<>(repository.findExistingTraceIds(missingIds));
-
+        // Targeted lookup of ONLY the needed upper-layer semantic nodes
         Map<MemoryLayer, Set<String>> neededLabelsByLayer = new LinkedHashMap<>();
         for (MemoryEvent record : missing) {
             neededLabelsByLayer.computeIfAbsent(MemoryLayer.SCHEMA, ignored -> new LinkedHashSet<>())

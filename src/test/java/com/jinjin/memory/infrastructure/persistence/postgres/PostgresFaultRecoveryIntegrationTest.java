@@ -46,6 +46,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
@@ -423,18 +424,224 @@ class PostgresFaultRecoveryIntegrationTest {
     }
 
     @Test
-    void legacyDatabaseWithDuplicateDerivedEdgesUpgradesCleanlyViaV3Migration() throws Exception {
+    void rebuildDuringConcurrentDeleteNeverResurrectsAssociativeIndex() throws Exception {
+        PgEnv env = requirePostgres();
+        String ns = "pg-rebuild-" + UUID.randomUUID().toString().substring(0, 8);
+        PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "it-user", "it-agent", 8, true);
+
+        try (HikariDataSource ds = PostgresDataSourceFactory.create(config)) {
+            PostgresMemoryRepository memoryRepo = new PostgresMemoryRepository(ds, config);
+            PostgresAssociativeMemoryRepository assocRepo = new PostgresAssociativeMemoryRepository(ds, config);
+            AssociativeMemoryEngine assocEngine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
+
+            Instant now = Instant.now();
+            String delId = "rebuild-del-" + ns;
+            MemoryEvent e1 = new MemoryEvent(
+                    delId, "重建遗忘测试", EventType.OBSERVATION, "敏感记录",
+                    "星尘网关密钥需要在重建前彻底销毁。", List.of(), List.of("星尘网关", "销毁密钥"),
+                    "", "", "", List.of(),
+                    TemporalRange.point(now, TemporalPrecision.EXACT, "", 0.9),
+                    now, "pg-it", 0.9, false
+            );
+            memoryRepo.append(e1);
+            assocEngine.learn(e1);
+            assertTrue(assocRepo.hasEngram(delId));
+
+            // Take stale snapshot BEFORE delete, then delete inside rebuild's ProgressListener right before replaceAll()!
+            List<MemoryEvent> staleSnapshot = memoryRepo.load();
+            assocEngine.rebuild(staleSnapshot, (done, total) -> {
+                try {
+                    assertTrue(memoryRepo.softDelete(delId));
+                    assocEngine.forgetEvent(delId);
+                } catch (IOException ex) {
+                    throw new RuntimeException(ex);
+                }
+            });
+
+            // Verify rebuild NEVER resurrected postings, claim marker, units, or engram_count
+            assertTrue(memoryRepo.findByIds(List.of(delId)).isEmpty());
+            assertFalse(assocRepo.hasEngram(delId), "Full rebuild must not resurrect deleted event postings");
+            assertTrue(assocRepo.findPostingsByEventIds(List.of(delId)).isEmpty());
+            assertEquals(0L, assocRepo.countEngrams(), "engram_count must be 0 after rebuilding deleted-only corpus");
+            try (Connection conn = ds.getConnection();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "SELECT COUNT(*) FROM assoc_indexed_events WHERE namespace = ? AND event_id = ?")) {
+                ps.setString(1, ns);
+                ps.setString(2, delId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(0, rs.getInt(1), "assoc_indexed_events claim marker must remain 0");
+                }
+            }
+        }
+    }
+
+    @Test
+    void corruptedPostingsWithRemainingClaimMarkerHealWithoutDoubleCounting() throws Exception {
+        PgEnv env = requirePostgres();
+        String ns = "pg-corrupt-" + UUID.randomUUID().toString().substring(0, 8);
+        PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "it-user", "it-agent", 8, true);
+
+        try (HikariDataSource ds = PostgresDataSourceFactory.create(config)) {
+            PostgresMemoryRepository memoryRepo = new PostgresMemoryRepository(ds, config);
+            PostgresMemoryTimelineRepository timelineRepo = new PostgresMemoryTimelineRepository(ds, config);
+            PostgresAssociativeMemoryRepository assocRepo = new PostgresAssociativeMemoryRepository(ds, config);
+            AssociativeMemoryEngine assocEngine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
+            AssociativeConsolidator consolidator = new AssociativeConsolidator(
+                    ns, memoryRepo, timelineRepo, assocRepo, assocEngine
+            );
+
+            Instant now = Instant.now();
+            String eventId = "corrupt-post-" + ns;
+            MemoryEvent e1 = new MemoryEvent(
+                    eventId, "倒排损坏测试", EventType.OBSERVATION, "倒排损坏测试",
+                    "玄武存储节点完成磁盘校验。", List.of(), List.of("玄武存储", "磁盘校验"),
+                    "", "", "", List.of(),
+                    TemporalRange.point(now, TemporalPrecision.EXACT, "", 0.9),
+                    now, "pg-it", 0.95, false
+            );
+            memoryRepo.append(e1);
+            assocEngine.learn(e1);
+            consolidator.consolidateMinor(); // Advance watermark past e1!
+
+            int originalPostings = assocRepo.findPostingsByEventIds(List.of(eventId))
+                    .getOrDefault(eventId, List.of()).size();
+            assertTrue(originalPostings >= 2, "Expected multiple postings initially");
+            assertEquals(1L, assocRepo.countEngrams());
+
+            // Corrupt DB: delete ALL assoc_engram_postings rows while KEEPING assoc_indexed_events claim marker!
+            try (Connection conn = ds.getConnection();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "DELETE FROM assoc_engram_postings WHERE namespace = ? AND event_id = ?")) {
+                ps.setString(1, ns);
+                ps.setString(2, eventId);
+                assertEquals(originalPostings, ps.executeUpdate());
+            }
+            assertFalse(assocRepo.hasEngram(eventId), "hasEngram must return false when real postings are missing");
+            assertEquals(List.of(eventId), assocRepo.findClaimedEventsMissingPostings(10));
+
+            // Run Minor and Smart Major consolidation: MUST restore ALL postings WITHOUT double-counting doc_freq or engram_count!
+            var minorReport = consolidator.consolidateMinor();
+            assertEquals(1, minorReport.backfilledEvents(), "Minor consolidation must genuinely repair the missing postings");
+            consolidator.consolidateSmart(true);
+
+            int restoredPostings = assocRepo.findPostingsByEventIds(List.of(eventId))
+                    .getOrDefault(eventId, List.of()).size();
+            assertEquals(originalPostings, restoredPostings, "All corrupted postings must be completely restored");
+            assertTrue(assocRepo.hasEngram(eventId));
+            assertEquals(1L, assocRepo.countEngrams(), "Repair must NOT double-increment engram_count");
+            List<MemoryUnit> units = assocRepo.findUnitsByNormalizedLabels(List.of("玄武存储"));
+            assertEquals(1, units.size());
+            assertEquals(1L, units.getFirst().occurrenceCount(),
+                    "Repair of missing postings must NOT double-increment unit doc_freq");
+        }
+    }
+
+    @Test
+    void crossInstanceConcurrentGraphIndexingProducesZeroDuplicateSemanticNodesAndHealsPartialLinkDamage() throws Exception {
+        PgEnv env = requirePostgres();
+        String ns = "pg-graph-" + UUID.randomUUID().toString().substring(0, 8);
+        PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "it-user", "it-agent", 10, true);
+
+        try (HikariDataSource ds = PostgresDataSourceFactory.create(config)) {
+            PostgresMemoryRepository memoryRepo = new PostgresMemoryRepository(ds, config);
+            PostgresMemoryTimelineRepository timelineRepo = new PostgresMemoryTimelineRepository(ds, config);
+            PostgresAssociativeMemoryRepository assocRepo = new PostgresAssociativeMemoryRepository(ds, config);
+            AssociativeMemoryEngine assocEngine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
+
+            // Two independent MemoryIndexer + PostgresMemoryGraphRepository instances simulating two separate JVMs
+            PostgresMemoryGraphRepository repoA = new PostgresMemoryGraphRepository(ds, config);
+            PostgresMemoryGraphRepository repoB = new PostgresMemoryGraphRepository(ds, config);
+            MemoryIndexer indexerA = new MemoryIndexer(repoA);
+            MemoryIndexer indexerB = new MemoryIndexer(repoB);
+
+            Instant now = Instant.now();
+            String eventId = "graph-race-" + ns;
+            MemoryEvent e1 = new MemoryEvent(
+                    eventId, "机房巡检", EventType.OBSERVATION, "今天完成巡检。",
+                    "今天完成巡检。", List.of(), List.of("甲机房", "乙机房"),
+                    "", "", "", List.of(),
+                    TemporalRange.point(now, TemporalPrecision.EXACT, "", 0.9),
+                    now, "pg-it", 0.95, false
+            );
+            memoryRepo.append(e1);
+
+            // P1-2: Race two independent MemoryIndexer instances on the same brand-new event concurrently!
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch go = new CountDownLatch(1);
+            try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+                Future<?> fa = pool.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    indexerA.index(e1);
+                    return null;
+                });
+                Future<?> fb = pool.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    indexerB.index(e1);
+                    return null;
+                });
+                ready.await();
+                go.countDown();
+                fa.get();
+                fb.get();
+            }
+
+            List<MemoryNode> nodesAfterRace = repoA.loadNodes();
+            List<MemoryLink> linksAfterRace = repoA.loadLinks();
+            // Exactly 5 nodes: TRACE + SCHEMA(生活) + THEME(未分类) + CONCEPT(甲机房) + CONCEPT(乙机房)
+            assertEquals(5, nodesAfterRace.size(),
+                    "Cross-instance concurrent graph indexing must produce exactly 5 nodes (zero duplicate semantic nodes)");
+            // Exactly 5 links: theme->schema, concept->theme, trace->甲机房, 甲机房->乙机房, trace->乙机房
+            assertEquals(5, linksAfterRace.size(),
+                    "Cross-instance concurrent graph indexing must produce exactly 5 links");
+            assertEquals(2, repoA.countOutgoingDerivedLinks(List.of(eventId)).getOrDefault(eventId, 0));
+
+            // Advance watermark cleanly
+            AssociativeConsolidator consolidator = new AssociativeConsolidator(
+                    ns, memoryRepo, timelineRepo, assocRepo, assocEngine, indexerA, null
+            );
+            consolidator.consolidateMinor();
+
+            // Section 4.1: Delete ONLY 1 of the 2 outgoing DERIVED_FROM links (partial graph edge corruption!)
+            try (Connection conn = ds.getConnection();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "DELETE FROM memory_graph_links WHERE id = ("
+                                 + "  SELECT id FROM memory_graph_links "
+                                 + "  WHERE namespace = ? AND from_node_id = ? AND link_type = 'DERIVED_FROM' "
+                                 + "  ORDER BY id ASC LIMIT 1"
+                                 + ")")) {
+                ps.setString(1, ns);
+                ps.setString(2, eventId);
+                assertEquals(1, ps.executeUpdate());
+            }
+            assertEquals(1, repoA.countOutgoingDerivedLinks(List.of(eventId)).getOrDefault(eventId, 0),
+                    "Exactly 1 DERIVED_FROM link should remain after partial damage");
+
+            // Minor / Smart Major consolidation MUST detect partial link damage (1 < 2) and restore the missing link!
+            consolidator.consolidateSmart(true);
+            assertEquals(2, repoA.countOutgoingDerivedLinks(List.of(eventId)).getOrDefault(eventId, 0),
+                    "Partial graph link damage (1 of 2 links deleted) must be automatically healed back to 2");
+            assertEquals(5, repoA.loadNodes().size(), "Healing partial link damage must not duplicate nodes");
+            assertEquals(5, repoA.loadLinks().size(), "Healing partial link damage must restore exact 5 links");
+        }
+    }
+
+    @Test
+    void legacyDatabaseWithDuplicateEdgesAndSemanticNodesUpgradesCleanlyViaV3AndV4Migrations() throws Exception {
         PgEnv env = requirePostgres();
         String ns = "pg-mig-" + UUID.randomUUID().toString().substring(0, 8);
         PostgresConfig config = new PostgresConfig(env.url(), env.user(), env.password(), ns, "mig", "mig", 4, false);
 
         try (HikariDataSource ds = PostgresDataSourceFactory.create(config)) {
-            // Simulate a legacy V1 + V2 database (drop V3 unique indexes and claim table, insert duplicate edges)
+            // Simulate a legacy V1 + V2 database (no chrono_schema_migrations, no V3/V4 unique indexes)
             try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
+                st.execute("DROP TABLE IF EXISTS chrono_schema_migrations");
                 st.execute("DROP INDEX IF EXISTS uq_memory_event_relations_edge");
                 st.execute("DROP INDEX IF EXISTS uq_memory_graph_links_edge");
+                st.execute("DROP INDEX IF EXISTS uq_memory_graph_semantic_node");
                 st.execute("DROP TABLE IF EXISTS assoc_indexed_events");
-                // Ensure V1 + V2 tables exist
                 for (String ddl : PostgresDataSourceFactory.splitSqlStatements(
                         PostgresDataSourceFactory.loadSchemaSql("/db/V1__init_schema.sql"))) {
                     st.execute(ddl);
@@ -444,7 +651,7 @@ class PostgresFaultRecoveryIntegrationTest {
                     st.execute(ddl);
                 }
 
-                // Insert 2 active events + 2 DUPLICATE timeline relations + 2 DUPLICATE graph links + 1 V2 posting
+                // Insert 2 active events + 2 duplicate timeline relations + 2 duplicate semantic CONCEPT nodes + links
                 String e1 = "mig-e1-" + ns;
                 String e2 = "mig-e2-" + ns;
                 try (PreparedStatement ps = conn.prepareStatement(
@@ -462,9 +669,17 @@ class PostgresFaultRecoveryIntegrationTest {
                         + "VALUES ('dup-rel-1-" + ns + "', '" + ns + "', 'mig-topic', '" + e1 + "', '" + e2 + "', 'CORRECTS', 0.8), "
                         + "('dup-rel-2-" + ns + "', '" + ns + "', 'mig-topic', '" + e1 + "', '" + e2 + "', 'CORRECTS', 0.95)");
 
+                // Duplicate semantic CONCEPT nodes ("甲机房") created under legacy schema, both linked from e1
+                String c1 = "dup-c1-" + ns;
+                String c2 = "dup-c2-" + ns;
+                st.execute("INSERT INTO memory_graph_nodes (id, namespace, layer, label, created_at, updated_at, last_activated_at) "
+                        + "VALUES ('" + c1 + "', '" + ns + "', 'CONCEPT', '甲机房', NOW() - INTERVAL '1 minute', NOW(), NOW()), "
+                        + "('" + c2 + "', '" + ns + "', 'CONCEPT', '甲机房', NOW(), NOW(), NOW())");
+
                 st.execute("INSERT INTO memory_graph_links (id, namespace, from_node_id, to_node_id, link_type, weight, confidence, created_at, updated_at) "
-                        + "VALUES ('dup-lnk-1-" + ns + "', '" + ns + "', '" + e1 + "', 'concept-" + ns + "', 'DERIVED_FROM', 0.5, 0.8, NOW(), NOW()), "
-                        + "('dup-lnk-2-" + ns + "', '" + ns + "', '" + e1 + "', 'concept-" + ns + "', 'DERIVED_FROM', 1.0, 0.9, NOW(), NOW())");
+                        + "VALUES ('dup-lnk-1-" + ns + "', '" + ns + "', '" + e1 + "', '" + c1 + "', 'DERIVED_FROM', 0.5, 0.8, NOW(), NOW()), "
+                        + "('dup-lnk-2-" + ns + "', '" + ns + "', '" + e1 + "', '" + c1 + "', 'DERIVED_FROM', 0.7, 0.85, NOW(), NOW()), "
+                        + "('dup-lnk-3-" + ns + "', '" + ns + "', '" + e1 + "', '" + c2 + "', 'DERIVED_FROM', 1.0, 0.9, NOW(), NOW())");
 
                 String unitId = "mig-u-" + ns;
                 st.execute("INSERT INTO assoc_units (id, namespace, unit_type, label, normalized_label, doc_freq) "
@@ -473,9 +688,11 @@ class PostgresFaultRecoveryIntegrationTest {
                         + "VALUES ('" + ns + "', '" + unitId + "', '" + e1 + "', 1.0, 1.0)");
             }
 
-            // Now run full auto-initialization (V1 + V2 + V3): must deduplicate & succeed cleanly!
+            // Run versioned schema initialization twice: 1st applies V1..V4, 2nd skips all applied versions cleanly
             assertDoesNotThrow(() -> PostgresDataSourceFactory.initializeSchema(ds),
-                    "Upgrading legacy DB with duplicate edges must succeed via V3 deduplication migration");
+                    "Upgrading legacy DB with duplicate edges and duplicate semantic nodes must succeed via V3+V4");
+            assertDoesNotThrow(() -> PostgresDataSourceFactory.initializeSchema(ds),
+                    "Repeated initializeSchema must be a version-tracked no-op");
 
             PostgresMemoryTimelineRepository timelineRepo = new PostgresMemoryTimelineRepository(ds, config);
             PostgresMemoryGraphRepository graphRepo = new PostgresMemoryGraphRepository(ds, config);
@@ -483,14 +700,27 @@ class PostgresFaultRecoveryIntegrationTest {
 
             List<MemoryEventRelation> rels = timelineRepo.loadRelations();
             assertEquals(1, rels.size(), "Duplicate legacy timeline relations must be deduplicated to 1");
-            assertEquals(0.95, rels.getFirst().confidence(), 1e-6, "Highest-confidence legacy relation should be kept");
+            assertEquals(0.95, rels.getFirst().confidence(), 1e-6);
+
+            List<MemoryNode> nodes = graphRepo.loadNodes();
+            assertEquals(1, nodes.size(), "Duplicate legacy CONCEPT:甲机房 nodes must be merged into 1 canonical node");
+            assertEquals("dup-c1-" + ns, nodes.getFirst().id(), "Earliest semantic node must be kept as canonical");
 
             List<MemoryLink> links = graphRepo.loadLinks();
-            assertEquals(1, links.size(), "Duplicate legacy graph links must be deduplicated to 1");
-            assertEquals(1.0, links.getFirst().weight(), 1e-6, "Highest-weight legacy graph link should be kept");
+            assertEquals(1, links.size(), "All 3 links across merged semantic nodes must collapse into 1 canonical link");
+            assertEquals("dup-c1-" + ns, links.getFirst().toNodeId());
+            assertEquals(1.0, links.getFirst().weight(), 1e-6, "Highest weight must be preserved when merging links");
 
             assertTrue(assocRepo.hasEngram("mig-e1-" + ns),
                     "V3 migration must backfill assoc_indexed_events from existing V2 postings");
+
+            // Verify all 4 migration versions are recorded in chrono_schema_migrations
+            try (Connection conn = ds.getConnection();
+                 Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM chrono_schema_migrations")) {
+                assertTrue(rs.next());
+                assertEquals(4, rs.getInt(1), "All 4 migration versions (V1..V4) must be recorded");
+            }
         }
     }
 

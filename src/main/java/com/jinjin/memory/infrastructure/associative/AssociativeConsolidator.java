@@ -197,6 +197,8 @@ public class AssociativeConsolidator {
             runBeforeConsolidateHook();
             Instant now = Instant.now();
             CompactionState previousState = associativeRepository.loadCompactionState();
+            int repairedPostings = repairClaimedEventsMissingPostings();
+            repairSuspectIncompleteGraphEvents();
             int orphanPostingsRemoved = associativeRepository.pruneDeletedEventPostings(Set.of());
             long globalDocs = Math.max(1L, associativeRepository.countEngrams());
 
@@ -220,7 +222,7 @@ public class AssociativeConsolidator {
 
             long elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L;
             return new ConsolidationReport(
-                    namespace, true, 0, 0, 0, 0,
+                    namespace, true, 0, repairedPostings, 0, 0,
                     recalibratedSynapses, prunedSynapses, orphanPostingsRemoved,
                     storageCompacted, previousState.lastProcessedLearnedAt(), elapsedMs
             );
@@ -243,6 +245,10 @@ public class AssociativeConsolidator {
             Instant now = Instant.now();
             CompactionState previousState = associativeRepository.loadCompactionState();
 
+            // Always heal any claimed events whose postings were corrupted/lost, plus suspect incomplete graph entries
+            int preRepairedPostings = repairClaimedEventsMissingPostings();
+            repairSuspectIncompleteGraphEvents();
+
             // 1. Select batch: watermark incremental for Minor, full active corpus for Major
             List<MemoryEvent> batch;
             List<MemoryEvent> deletedEvents = List.of();
@@ -260,7 +266,7 @@ public class AssociativeConsolidator {
                 if (batch.isEmpty()) {
                     long elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L;
                     return new ConsolidationReport(
-                            namespace, false, 0, 0, 0, 0, 0, 0, 0, false,
+                            namespace, false, 0, preRepairedPostings, 0, 0, 0, 0, 0, false,
                             previousState.lastProcessedLearnedAt(), elapsedMs
                     );
                 }
@@ -272,7 +278,7 @@ public class AssociativeConsolidator {
             Map<String, List<EngramPosting>> postingsByEvent = new LinkedHashMap<>(
                     associativeRepository.findPostingsByEventIds(batchIds)
             );
-            int backfilled = 0;
+            int backfilled = preRepairedPostings;
             List<String> backfilledIds = new ArrayList<>();
             for (MemoryEvent event : batch) {
                 if (event.deleted() || postingsByEvent.containsKey(event.id())) {
@@ -677,6 +683,56 @@ public class AssociativeConsolidator {
                 timelineRepository.append(repaired);
                 return repaired;
             }
+        }
+    }
+
+    private int repairClaimedEventsMissingPostings() throws IOException {
+        List<String> brokenIds = associativeRepository.findClaimedEventsMissingPostings(minorBatchLimit);
+        if (brokenIds.isEmpty()) {
+            return 0;
+        }
+        int repaired = 0;
+        Map<String, MemoryEvent> activeById = memoryRepository.findByIds(brokenIds);
+        for (String eventId : brokenIds) {
+            if (!activeById.containsKey(eventId)) {
+                continue;
+            }
+            synchronized (EventLockRegistry.lockFor(eventId)) {
+                MemoryEvent fresh = memoryRepository.findByIds(List.of(eventId)).get(eventId);
+                if (fresh != null && !fresh.deleted()) {
+                    associativeEngine.learn(fresh);
+                    if (associativeRepository.hasEngram(fresh.id())) {
+                        repaired++;
+                    }
+                }
+            }
+        }
+        return repaired;
+    }
+
+    private void repairSuspectIncompleteGraphEvents() throws IOException {
+        if (graphIndexer == null) {
+            return;
+        }
+        List<String> suspectIds = graphIndexer.findSuspectIncompleteEventIds(minorBatchLimit);
+        if (suspectIds.isEmpty()) {
+            return;
+        }
+        int repaired = 0;
+        Map<String, MemoryEvent> activeById = memoryRepository.findByIds(suspectIds);
+        for (String eventId : suspectIds) {
+            if (!activeById.containsKey(eventId)) {
+                continue;
+            }
+            synchronized (EventLockRegistry.lockFor(eventId)) {
+                MemoryEvent fresh = memoryRepository.findByIds(List.of(eventId)).get(eventId);
+                if (fresh != null && !fresh.deleted()) {
+                    repaired += graphIndexer.indexMissing(List.of(fresh));
+                }
+            }
+        }
+        if (repaired > 0 && onGraphUpdated != null) {
+            onGraphUpdated.run();
         }
     }
 

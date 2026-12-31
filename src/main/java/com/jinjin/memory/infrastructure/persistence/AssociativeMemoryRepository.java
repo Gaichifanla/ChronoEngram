@@ -164,6 +164,14 @@ public interface AssociativeMemoryRepository {
         return !findPostingsByEventIds(List.of(eventId)).isEmpty();
     }
 
+    /**
+     * Returns active event IDs that have an indexing claim marker but are missing actual postings
+     * (e.g. due to partial derived-index corruption), so consolidation can repair them without double-counting.
+     */
+    default List<String> findClaimedEventsMissingPostings(int limit) throws IOException {
+        return List.of();
+    }
+
     int pruneDeletedEventPostings(Set<String> activeEventIds) throws IOException;
 
     /**

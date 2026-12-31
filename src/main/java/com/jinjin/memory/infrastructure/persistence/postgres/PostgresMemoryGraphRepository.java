@@ -15,6 +15,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -41,6 +42,18 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
                 updated_at = EXCLUDED.updated_at,
                 last_activated_at = EXCLUDED.last_activated_at,
                 activation_count = EXCLUDED.activation_count
+            """;
+
+    private static final String UPSERT_SEMANTIC_NODE_SQL = """
+            INSERT INTO memory_graph_nodes (
+                id, namespace, layer, label, summary, content,
+                keywords, entities, confidence, importance,
+                created_at, updated_at, last_activated_at, activation_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (namespace, layer, label) WHERE layer <> 'TRACE' DO UPDATE SET
+                updated_at = GREATEST(memory_graph_nodes.updated_at, EXCLUDED.updated_at),
+                last_activated_at = GREATEST(memory_graph_nodes.last_activated_at, EXCLUDED.last_activated_at)
+            RETURNING id
             """;
 
     private static final String UPSERT_LINK_SQL = """
@@ -200,25 +213,71 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
                     ? Set.of()
                     : lockActiveEventIdsForShare(connection, traceEventIds);
 
-            List<MemoryNode> allowedNodes = hasNodes
-                    ? nodes.stream()
-                    .filter(n -> n.layer() != MemoryLayer.TRACE || activeEventIds.contains(n.id()))
-                    .toList()
-                    : List.of();
-            List<MemoryLink> allowedLinks = hasLinks
-                    ? links.stream()
-                    .filter(l -> l.type() != MemoryLinkType.DERIVED_FROM || activeEventIds.contains(l.fromNodeId()))
-                    .toList()
-                    : List.of();
-
-            if (!allowedNodes.isEmpty()) {
-                PostgresJdbc.executeBatch(connection, UPSERT_NODE_SQL, allowedNodes, this::bindNode);
+            List<MemoryNode> semanticNodes = new ArrayList<>();
+            List<MemoryNode> traceNodes = new ArrayList<>();
+            if (hasNodes) {
+                for (MemoryNode n : nodes) {
+                    if (n.layer() == MemoryLayer.TRACE) {
+                        if (activeEventIds.contains(n.id())) {
+                            traceNodes.add(n);
+                        }
+                    } else {
+                        semanticNodes.add(n);
+                    }
+                }
             }
-            if (!allowedLinks.isEmpty()) {
-                PostgresJdbc.executeBatch(connection, UPSERT_LINK_SQL, allowedLinks,
+
+            // Upsert non-TRACE semantic nodes in deterministic (layer, label) order and capture canonical DB IDs
+            Map<String, String> canonicalNodeIds = upsertSemanticNodesAndResolveIds(connection, semanticNodes);
+            if (!traceNodes.isEmpty()) {
+                PostgresJdbc.executeBatch(connection, UPSERT_NODE_SQL, traceNodes, this::bindNode);
+            }
+
+            List<MemoryLink> remappedLinks = new ArrayList<>();
+            if (hasLinks) {
+                for (MemoryLink l : links) {
+                    if (l.type() == MemoryLinkType.DERIVED_FROM && !activeEventIds.contains(l.fromNodeId())) {
+                        continue;
+                    }
+                    String fromId = canonicalNodeIds.getOrDefault(l.fromNodeId(), l.fromNodeId());
+                    String toId = canonicalNodeIds.getOrDefault(l.toNodeId(), l.toNodeId());
+                    if (!fromId.equals(toId)) {
+                        remappedLinks.add(new MemoryLink(
+                                l.id(), fromId, toId, l.type(), l.weight(), l.confidence(), l.createdAt(), l.updatedAt()
+                        ));
+                    }
+                }
+            }
+            if (!remappedLinks.isEmpty()) {
+                PostgresJdbc.executeBatch(connection, UPSERT_LINK_SQL, remappedLinks,
                         (conn, ps, link) -> bindLink(ps, link));
             }
         });
+    }
+
+    private Map<String, String> upsertSemanticNodesAndResolveIds(
+            Connection connection,
+            List<MemoryNode> semanticNodes
+    ) throws SQLException {
+        if (semanticNodes == null || semanticNodes.isEmpty()) {
+            return Map.of();
+        }
+        List<MemoryNode> sorted = semanticNodes.stream()
+                .sorted(Comparator.comparing((MemoryNode n) -> n.layer().name())
+                        .thenComparing(MemoryNode::label))
+                .toList();
+        Map<String, String> idMap = new LinkedHashMap<>();
+        try (PreparedStatement ps = connection.prepareStatement(UPSERT_SEMANTIC_NODE_SQL)) {
+            for (MemoryNode node : sorted) {
+                bindNode(connection, ps, node);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        idMap.put(node.id(), rs.getString("id"));
+                    }
+                }
+            }
+        }
+        return idMap;
     }
 
     private Set<String> lockActiveEventIdsForShare(Connection connection, Set<String> eventIds) throws SQLException {
@@ -287,6 +346,67 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
             return found;
         } catch (SQLException e) {
             throw new IOException("查询 PostgreSQL 完整 TRACE 节点失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public Map<String, Integer> countOutgoingDerivedLinks(Collection<String> eventIds) throws IOException {
+        if (eventIds == null || eventIds.isEmpty()) {
+            return Map.of();
+        }
+        String sql = "SELECT from_node_id, COUNT(*) AS cnt "
+                + "FROM memory_graph_links "
+                + "WHERE namespace = ? AND from_node_id = ANY(?) AND link_type = 'DERIVED_FROM' "
+                + "GROUP BY from_node_id";
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setArray(2, PostgresJdbc.toVarcharArray(connection, eventIds));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    counts.put(rs.getString("from_node_id"), rs.getInt("cnt"));
+                }
+            }
+            return counts;
+        } catch (SQLException e) {
+            throw new IOException("统计 PostgreSQL TRACE 出边数量失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public List<String> findSuspectIncompleteGraphEventIds(int limit) throws IOException {
+        int safeLimit = Math.max(1, limit);
+        String sql = "SELECT e.id "
+                + "FROM memory_events e "
+                + "WHERE e.namespace = ? AND NOT e.deleted "
+                + "  AND ("
+                + "    NOT EXISTS ("
+                + "      SELECT 1 FROM memory_graph_nodes n "
+                + "      WHERE n.namespace = e.namespace AND n.layer = 'TRACE' AND n.id = e.id"
+                + "    ) "
+                + "    OR ("
+                + "      SELECT COUNT(*) FROM memory_graph_links l "
+                + "      WHERE l.namespace = e.namespace AND l.from_node_id = e.id AND l.link_type = 'DERIVED_FROM'"
+                + "    ) < GREATEST(1, "
+                + "      (SELECT COUNT(DISTINCT btrim(x)) FROM unnest(e.entities) AS x WHERE btrim(x) <> '') "
+                + "      + CASE WHEN e.concept_label <> '' AND NOT (e.concept_label = ANY(e.entities)) THEN 1 ELSE 0 END"
+                + "    )"
+                + "  ) "
+                + "LIMIT ?";
+        List<String> suspects = new ArrayList<>();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setInt(2, safeLimit);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    suspects.add(rs.getString("id"));
+                }
+            }
+            return suspects;
+        } catch (SQLException e) {
+            throw new IOException("查询缺失或部分损坏分层图的事件失败: " + e.getMessage(), e);
         }
     }
 

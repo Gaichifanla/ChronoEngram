@@ -607,7 +607,19 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
                 System.out.printf("  学习进度 %d / %d%n", done, all);
             }
         });
-        System.out.printf("联想记忆网络完成，Engram %d，耗时 %.1fs%n", learned, (System.currentTimeMillis() - started) / 1000.0);
+        // Catch up any newly-added active events that arrived while rebuild was running
+        int caughtUp = 0;
+        for (MemoryEvent active : list()) {
+            synchronized (eventLock(active.id())) {
+                MemoryEvent fresh = loadActiveEvent(active.id());
+                if (fresh != null && !fresh.deleted()) {
+                    associativeMemory.learn(fresh);
+                    caughtUp++;
+                }
+            }
+        }
+        System.out.printf("联想记忆网络完成，Engram %d（增量追平检查 %d），耗时 %.1fs%n",
+                learned, caughtUp, (System.currentTimeMillis() - started) / 1000.0);
         return learned;
     }
 

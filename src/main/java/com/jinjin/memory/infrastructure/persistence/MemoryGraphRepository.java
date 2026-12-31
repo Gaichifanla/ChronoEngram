@@ -2,6 +2,7 @@ package com.jinjin.memory.infrastructure.persistence;
 
 import com.jinjin.memory.domain.MemoryLayer;
 import com.jinjin.memory.domain.MemoryLink;
+import com.jinjin.memory.domain.MemoryLinkType;
 import com.jinjin.memory.domain.MemoryNode;
 
 import java.io.IOException;
@@ -71,6 +72,31 @@ public interface MemoryGraphRepository {
             }
         }
         return complete;
+    }
+
+    /**
+     * Counts outgoing DERIVED_FROM links per TRACE event ID so partial link corruption (e.g. 1 of 2 links deleted)
+     * can be detected against the event's expected outgoing link count.
+     */
+    default Map<String, Integer> countOutgoingDerivedLinks(Collection<String> eventIds) throws IOException {
+        if (eventIds == null || eventIds.isEmpty()) {
+            return Map.of();
+        }
+        Set<String> wanted = new LinkedHashSet<>(eventIds);
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (MemoryLink link : loadLinks()) {
+            if (link.type() == MemoryLinkType.DERIVED_FROM && wanted.contains(link.fromNodeId())) {
+                counts.merge(link.fromNodeId(), 1, Integer::sum);
+            }
+        }
+        return counts;
+    }
+
+    /**
+     * Returns active event IDs suspected of missing a TRACE node or having fewer DERIVED_FROM links than expected.
+     */
+    default List<String> findSuspectIncompleteGraphEventIds(int limit) throws IOException {
+        return List.of();
     }
 
     /**
