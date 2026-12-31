@@ -66,6 +66,7 @@ public interface AssociativeMemoryRepository {
             double selfDecay,
             double spreadFactor,
             double minPropagation,
+            int postingCapPerUnit,
             int resultLimit
     ) throws IOException {
         return Optional.empty();
@@ -100,6 +101,19 @@ public interface AssociativeMemoryRepository {
     Map<String, List<EngramPosting>> findPostingsByEventIds(Collection<String> eventIds) throws IOException;
 
     int pruneDeletedEventPostings(Set<String> activeEventIds) throws IOException;
+
+    /**
+     * Optional set-based in-database global synapse weight recalibration (avoids loading millions
+     * of synapses into JVM heap during 10M-scale Major Compaction). Returns empty to fall back to
+     * in-memory recalibration via {@link #loadAllSynapses()}.
+     */
+    default Optional<Integer> recalibrateWeightsInPlace(
+            long totalDocs,
+            Set<String> hubUnitIds,
+            double minPruneWeight
+    ) throws IOException {
+        return Optional.empty();
+    }
 
     int pruneHubAndWeakSynapses(Set<String> hubUnitIds, double minWeight, int maxOutgoingPerUnit) throws IOException;
 

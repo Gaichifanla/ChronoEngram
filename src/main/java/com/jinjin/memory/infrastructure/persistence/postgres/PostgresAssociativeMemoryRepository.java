@@ -55,18 +55,65 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
         if (cached >= 0 && (nowMs - countCachedAtMs) < COUNT_CACHE_TTL_MS) {
             return cached;
         }
-        String sql = "SELECT COUNT(DISTINCT event_id) FROM assoc_engram_postings WHERE namespace = ?";
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setString(1, namespace);
-            try (ResultSet rs = ps.executeQuery()) {
-                long count = rs.next() ? rs.getLong(1) : 0L;
-                cachedEngramCount = count;
-                countCachedAtMs = nowMs;
-                return count;
+        // 1. O(1) primary-key lookup on assoc_compaction_state.engram_count (avoids scanning 100M+ postings)
+        String fastSql = "SELECT engram_count FROM assoc_compaction_state WHERE namespace = ?";
+        try (Connection connection = dataSource.getConnection()) {
+            try (PreparedStatement ps = connection.prepareStatement(fastSql)) {
+                ps.setString(1, namespace);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        long fastCount = rs.getLong(1);
+                        if (fastCount > 0) {
+                            cachedEngramCount = fastCount;
+                            countCachedAtMs = nowMs;
+                            return fastCount;
+                        }
+                    }
+                }
+            }
+            // 2. Fallback when counter is uninitialized: check if postings exist, using compact event count
+            String fallbackSql = "SELECT CASE WHEN EXISTS (SELECT 1 FROM assoc_engram_postings WHERE namespace = ?) "
+                    + "THEN (SELECT COUNT(*) FROM memory_events WHERE namespace = ? AND NOT deleted) ELSE 0 END";
+            try (PreparedStatement ps = connection.prepareStatement(fallbackSql)) {
+                ps.setString(1, namespace);
+                ps.setString(2, namespace);
+                try (ResultSet rs = ps.executeQuery()) {
+                    long count = rs.next() ? rs.getLong(1) : 0L;
+                    cachedEngramCount = count;
+                    countCachedAtMs = nowMs;
+                    return count;
+                }
             }
         } catch (SQLException e) {
             throw new IOException("统计 PostgreSQL assoc_engram_postings 失败: " + e.getMessage(), e);
+        }
+    }
+
+    private void adjustEngramCount(Connection connection, long delta) throws SQLException {
+        if (delta == 0) {
+            return;
+        }
+        String sql = "INSERT INTO assoc_compaction_state (namespace, last_compacted_at, runs_count, engram_count) "
+                + "VALUES (?, NOW(), 0, GREATEST(0, ?)) "
+                + "ON CONFLICT (namespace) DO UPDATE SET "
+                + "  engram_count = GREATEST(0, assoc_compaction_state.engram_count + ?)";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setLong(2, delta);
+            ps.setLong(3, delta);
+            ps.executeUpdate();
+        }
+    }
+
+    private void setEngramCount(Connection connection, long exactCount) throws SQLException {
+        String sql = "INSERT INTO assoc_compaction_state (namespace, last_compacted_at, runs_count, engram_count) "
+                + "VALUES (?, NOW(), 0, GREATEST(0, ?)) "
+                + "ON CONFLICT (namespace) DO UPDATE SET "
+                + "  engram_count = GREATEST(0, EXCLUDED.engram_count)";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setLong(2, exactCount);
+            ps.executeUpdate();
         }
     }
 
@@ -87,24 +134,23 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
 
     @Override
     public AssociativeMemoryStats stats() throws IOException {
+        long engrams = countEngrams();
         String sql = "SELECT "
                 + "(SELECT COUNT(*) FROM assoc_units WHERE namespace = ?) AS units_cnt, "
-                + "(SELECT COUNT(*) FROM assoc_synapses WHERE namespace = ?) AS synapses_cnt, "
-                + "(SELECT COUNT(DISTINCT event_id) FROM assoc_engram_postings WHERE namespace = ?) AS engrams_cnt";
+                + "(SELECT COUNT(*) FROM assoc_synapses WHERE namespace = ?) AS synapses_cnt";
         try (Connection connection = dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, namespace);
             ps.setString(2, namespace);
-            ps.setString(3, namespace);
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     return new AssociativeMemoryStats(
-                            rs.getInt("units_cnt"),
-                            rs.getInt("synapses_cnt"),
-                            rs.getInt("engrams_cnt")
+                            rs.getLong("units_cnt"),
+                            rs.getLong("synapses_cnt"),
+                            engrams
                     );
                 }
-                return new AssociativeMemoryStats(0, 0, 0);
+                return new AssociativeMemoryStats(0, 0, engrams);
             }
         } catch (SQLException e) {
             throw new IOException("读取 PostgreSQL 联想记忆统计失败: " + e.getMessage(), e);
@@ -299,16 +345,21 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             acts[i++] = entry.getValue();
         }
 
-        String sql = "SELECT p.event_id, "
-                + "  SUM(u.act * p.strength) / GREATEST(p.engram_norm, 0.01) AS assoc_score, "
-                + "  ARRAY_AGG(p.unit_id ORDER BY (u.act * p.strength) DESC) AS matched_units "
-                + "FROM assoc_engram_postings p "
-                + "JOIN unnest(?::varchar[], ?::double precision[]) AS u(unit_id, act) "
-                + "  ON p.unit_id = u.unit_id "
+        String sql = "SELECT po.event_id, "
+                + "  SUM(u.act * po.strength) / GREATEST(po.engram_norm, 0.01::double precision) AS assoc_score, "
+                + "  ARRAY_AGG(po.unit_id ORDER BY (u.act * po.strength) DESC) AS matched_units "
+                + "FROM unnest(?::varchar[], ?::double precision[]) AS u(unit_id, act) "
+                + "CROSS JOIN LATERAL ("
+                + "  SELECT p.event_id, p.unit_id, p.strength, p.engram_norm "
+                + "  FROM assoc_engram_postings p "
+                + "  WHERE p.namespace = ? AND p.unit_id = u.unit_id "
+                + "  ORDER BY p.strength DESC, p.created_at DESC "
+                + "  LIMIT 500"
+                + ") po "
                 + "JOIN memory_events e "
-                + "  ON e.id = p.event_id AND e.namespace = p.namespace "
-                + "WHERE p.namespace = ? AND NOT e.deleted "
-                + "GROUP BY p.event_id, p.engram_norm "
+                + "  ON e.id = po.event_id AND e.namespace = ? "
+                + "WHERE NOT e.deleted "
+                + "GROUP BY po.event_id, po.engram_norm "
                 + "ORDER BY assoc_score DESC "
                 + "LIMIT ?";
         try (Connection connection = dataSource.getConnection();
@@ -316,7 +367,8 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             ps.setArray(1, connection.createArrayOf("varchar", unitIds.toArray(String[]::new)));
             ps.setArray(2, connection.createArrayOf("float8", acts));
             ps.setString(3, namespace);
-            ps.setInt(4, limit);
+            ps.setString(4, namespace);
+            ps.setInt(5, limit);
             List<ScoredEventId> results = new ArrayList<>();
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -344,6 +396,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             double selfDecay,
             double spreadFactor,
             double minPropagation,
+            int postingCapPerUnit,
             int resultLimit
     ) throws IOException {
         if (seedActivations == null || seedActivations.isEmpty() || resultLimit <= 0) {
@@ -381,6 +434,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             }
             ps.setInt(p++, Math.max(1, limitPerUnit));
             ps.setInt(p++, Math.max(1, activeUnitLimit));
+            ps.setInt(p++, Math.max(50, postingCapPerUnit));
             ps.setInt(p, Math.max(1, resultLimit));
 
             List<ScoredEventId> results = new ArrayList<>();
@@ -399,13 +453,22 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
     }
 
     /**
-     * Builds the single-round-trip PostgreSQL 16 WITH RECURSIVE + LATERAL spreading and inverted posting SQL.
+     * Builds the single-round-trip PostgreSQL 16 WITH RECURSIVE + bounded LATERAL spreading and inverted posting SQL.
+     * Both synapse traversal and inverted posting reads are strictly capped per unit so query latency stays
+     * O(activeUnitLimit * postingCapPerUnit) even at 10M+ events with Zipfian hot domain terms.
      */
     static String buildRecursiveSpreadSql(boolean filterRelations) {
         String relationPredicate = filterRelations ? " AND s.relation_kind = ANY(?)" : "";
         String idfExpr = "GREATEST(0.15::double precision, LEAST(1.0::double precision, "
                 + "LN(1.0::double precision + (p.n_docs + 1.0) / (GREATEST(1::bigint, LEAST(u.doc_freq, p.total_docs))::double precision + 1.0)) "
                 + "/ LN(1.0::double precision + (p.n_docs + 2.0) / 2.0)))";
+        String typeCondExpr = "(CASE u.unit_type "
+                + "WHEN 'ENTITY' THEN 1.0::double precision "
+                + "WHEN 'CONCEPT' THEN 0.95::double precision "
+                + "WHEN 'FEATURE' THEN 0.45::double precision "
+                + "WHEN 'THEME' THEN 0.40::double precision "
+                + "ELSE 0.0::double precision END)";
+        String stepActExpr = "(sp.act * e.weight * p.spread_factor * " + idfExpr + " * " + typeCondExpr + ")";
         return "WITH RECURSIVE "
                 + "params AS MATERIALIZED ("
                 + "  SELECT "
@@ -428,7 +491,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 + "    e.to_unit_id, "
                 + "    sp.unit_id, "
                 + "    sp.hop + 1, "
-                + "    sp.act * e.weight * p.spread_factor * " + idfExpr + " "
+                + "    " + stepActExpr + " "
                 + "  FROM spread sp "
                 + "  CROSS JOIN params p "
                 + "  JOIN assoc_units src_u "
@@ -449,7 +512,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 + "  WHERE e.to_unit_id <> sp.prev_unit_id "
                 + "    AND u.unit_type <> 'SCHEMA' "
                 + "    AND NOT (p.total_docs >= 30 AND u.doc_freq >= 20 AND (u.doc_freq::double precision / GREATEST(1::bigint, p.total_docs)::double precision) > 0.12) "
-                + "    AND (sp.act * e.weight * p.spread_factor * " + idfExpr + ") >= p.min_prop"
+                + "    AND " + stepActExpr + " >= p.min_prop"
                 + "), "
                 + "activated AS ("
                 + "  SELECT "
@@ -465,11 +528,17 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 + "  po.event_id, "
                 + "  SUM(a.final_act * po.strength) / GREATEST(po.engram_norm, 0.01::double precision) AS assoc_score, "
                 + "  ARRAY_AGG(po.unit_id ORDER BY (a.final_act * po.strength) DESC) AS matched_units "
-                + "FROM assoc_engram_postings po "
-                + "JOIN activated a ON po.unit_id = a.unit_id "
-                + "JOIN memory_events ev ON ev.id = po.event_id AND ev.namespace = po.namespace "
+                + "FROM activated a "
                 + "CROSS JOIN params p "
-                + "WHERE po.namespace = p.ns AND NOT ev.deleted "
+                + "CROSS JOIN LATERAL ("
+                + "  SELECT p2.event_id, p2.unit_id, p2.strength, p2.engram_norm "
+                + "  FROM assoc_engram_postings p2 "
+                + "  WHERE p2.namespace = p.ns AND p2.unit_id = a.unit_id "
+                + "  ORDER BY p2.strength DESC, p2.created_at DESC "
+                + "  LIMIT ?"
+                + ") po "
+                + "JOIN memory_events ev ON ev.id = po.event_id AND ev.namespace = p.ns "
+                + "WHERE NOT ev.deleted "
                 + "GROUP BY po.event_id, po.engram_norm "
                 + "ORDER BY assoc_score DESC "
                 + "LIMIT ?";
@@ -488,6 +557,10 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 upsertUnits(connection, units);
                 upsertSynapses(connection, synapses);
                 upsertPostings(connection, postings);
+                if (postings != null && !postings.isEmpty()) {
+                    long distinctEvents = postings.stream().map(EngramPosting::eventId).distinct().count();
+                    adjustEngramCount(connection, distinctEvents);
+                }
                 connection.commit();
                 if (units != null) {
                     units.forEach(this::cacheUnit);
@@ -517,6 +590,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             ps.setString(1, namespace);
             ps.setString(2, eventId);
             if (ps.executeUpdate() > 0) {
+                adjustEngramCount(connection, -1L);
                 invalidateCountCache();
             }
         } catch (SQLException e) {
@@ -550,6 +624,8 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 upsertUnits(connection, units);
                 upsertSynapses(connection, synapses);
                 upsertPostings(connection, postings);
+                long distinctEvents = postings == null ? 0L : postings.stream().map(EngramPosting::eventId).distinct().count();
+                setEngramCount(connection, distinctEvents);
                 connection.commit();
                 unitByIdCache.clear();
                 if (units != null) {
@@ -715,6 +791,65 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
     }
 
     @Override
+    public Optional<Integer> recalibrateWeightsInPlace(
+            long totalDocs,
+            Set<String> hubUnitIds,
+            double minPruneWeight
+    ) throws IOException {
+        boolean hasHubs = hubUnitIds != null && !hubUnitIds.isEmpty();
+        String sql = buildRecalibrateWeightsSql(hasHubs);
+        long effectiveTotal = Math.max(1L, totalDocs);
+        double nDocs = Math.max(2L, effectiveTotal);
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            int p = 1;
+            ps.setLong(p++, effectiveTotal);
+            ps.setDouble(p++, nDocs);
+            ps.setDouble(p++, minPruneWeight);
+            ps.setString(p++, namespace);
+            if (hasHubs) {
+                Array hubs = connection.createArrayOf("varchar", hubUnitIds.toArray(String[]::new));
+                ps.setArray(p++, hubs);
+                ps.setArray(p, hubs);
+            }
+            return Optional.of(ps.executeUpdate());
+        } catch (SQLException e) {
+            throw new IOException("PostgreSQL 集合式全局突触权重重算失败: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Set-based PostgreSQL 16 global directed PMI * IDF synapse recalibration (zero JVM heap usage at 10M+ scale).
+     */
+    static String buildRecalibrateWeightsSql(boolean hasHubs) {
+        String idfB = "GREATEST(0.15::double precision, LEAST(1.0::double precision, "
+                + "LN(1.0::double precision + (p.n_docs + 1.0) / (GREATEST(1::bigint, LEAST(tu.doc_freq, p.total_docs))::double precision + 1.0)) "
+                + "/ LN(1.0::double precision + (p.n_docs + 2.0) / 2.0)))";
+        String boostExpr = "CASE s.relation_kind "
+                + "WHEN 'CORRECTION' THEN 1.15::double precision "
+                + "WHEN 'TEMPORAL' THEN 0.85::double precision "
+                + "ELSE 1.0::double precision END";
+        String rawWeight = "GREATEST(0.02::double precision, LEAST(0.99::double precision, "
+                + "((s.co_count::double precision / (GREATEST(1::bigint, fu.doc_freq)::double precision + 0.8)) "
+                + "* (0.25 + 0.75 * " + idfB + ")) * " + boostExpr + "))";
+        String hubFilter = hasHubs
+                ? " AND NOT (s.from_unit_id = ANY(?) OR s.to_unit_id = ANY(?))"
+                : "";
+        return "WITH params AS MATERIALIZED ("
+                + "  SELECT ?::bigint AS total_docs, ?::double precision AS n_docs, ?::double precision AS min_prune"
+                + ") "
+                + "UPDATE assoc_synapses s "
+                + "SET weight = " + rawWeight + " "
+                + "FROM assoc_units fu, assoc_units tu, params p "
+                + "WHERE s.namespace = ? "
+                + "  AND fu.namespace = s.namespace AND fu.id = s.from_unit_id "
+                + "  AND tu.namespace = s.namespace AND tu.id = s.to_unit_id"
+                + hubFilter
+                + "  AND " + rawWeight + " >= p.min_prune "
+                + "  AND ABS(" + rawWeight + " - s.weight) >= 0.005";
+    }
+
+    @Override
     public int pruneHubAndWeakSynapses(Set<String> hubUnitIds, double minWeight, int maxOutgoingPerUnit) throws IOException {
         int removed = 0;
         try (Connection connection = dataSource.getConnection()) {
@@ -772,16 +907,27 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
 
     @Override
     public boolean compactStorage() throws IOException {
-        String sql = "UPDATE assoc_units u "
+        String degreeSql = "UPDATE assoc_units u "
                 + "SET degree = COALESCE(("
                 + "  SELECT COUNT(*) FROM assoc_synapses s "
                 + "  WHERE s.namespace = u.namespace AND s.from_unit_id = u.id"
                 + "), 0) "
                 + "WHERE u.namespace = ?";
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setString(1, namespace);
-            ps.executeUpdate();
+        String syncCountSql = "INSERT INTO assoc_compaction_state (namespace, last_compacted_at, runs_count, engram_count) "
+                + "VALUES (?, NOW(), 0, (SELECT COUNT(*) FROM memory_events WHERE namespace = ? AND NOT deleted)) "
+                + "ON CONFLICT (namespace) DO UPDATE SET "
+                + "  engram_count = EXCLUDED.engram_count";
+        try (Connection connection = dataSource.getConnection()) {
+            try (PreparedStatement ps = connection.prepareStatement(degreeSql)) {
+                ps.setString(1, namespace);
+                ps.executeUpdate();
+            }
+            try (PreparedStatement ps = connection.prepareStatement(syncCountSql)) {
+                ps.setString(1, namespace);
+                ps.setString(2, namespace);
+                ps.executeUpdate();
+            }
+            invalidateCountCache();
             return true;
         } catch (SQLException e) {
             throw new IOException("更新 assoc_units 出度统计失败: " + e.getMessage(), e);

@@ -3,6 +3,7 @@ package com.jinjin.memory;
 import com.jinjin.memory.infrastructure.associative.AssociativeBenchmarkRunner;
 import com.jinjin.memory.infrastructure.associative.AssociativeBenchmarkRunner.BenchmarkConfig;
 import com.jinjin.memory.infrastructure.associative.AssociativeBenchmarkRunner.BenchmarkReport;
+import com.jinjin.memory.infrastructure.associative.AssociativeBenchmarkRunner.StreamingStressReport;
 import com.jinjin.memory.infrastructure.persistence.JsonlAssociativeMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.JsonlMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository;
@@ -20,26 +21,29 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.Comparator;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.stream.Stream;
 
 /**
- * Standalone benchmark CLI for stress-testing ChronoEngram's sparse associative engine at scale.
+ * Standalone benchmark CLI for stress-testing ChronoEngram's sparse associative engine up to 10M+ 1-year rich events.
  *
  * Usage:
- *   --events <n>           Number of events to generate (default: 100000)
- *   --backend <jsonl|pg>   Storage backend to benchmark (default: jsonl)
- *   --no-major             Skip Major Compaction phase
- *   --keep-data            Keep temporary benchmark directory / PostgreSQL namespace after run
+ *   --events <n>                Number of events (default: 100000 for jsonl, 10000000 for pg/stream)
+ *   --backend <jsonl|pg|stream> Backend mode:
+ *                                 jsonl  = End-to-end JSONL rich 1-year benchmark
+ *                                 pg     = Constant-memory PostgreSQL 16 COPY 10M+ benchmark + recursive CTE recall
+ *                                 stream = Constant-memory 10M+ streaming rich corpus & SparseUnitEncoder stress test
+ *   --batch-size <n>            Streaming batch size (default: 50000)
+ *   --no-major                  Skip Major Compaction phase
+ *   --keep-data                 Keep temporary benchmark directory / PostgreSQL namespace after run
  */
 public final class AssociativeBenchmarkMain {
     private AssociativeBenchmarkMain() {
     }
 
     public static void main(String[] args) throws IOException {
-        int events = 100_000;
+        long events = -1L;
         String backend = "jsonl";
+        int batchSize = 50_000;
         boolean runMajor = true;
         boolean keepData = false;
 
@@ -47,12 +51,17 @@ public final class AssociativeBenchmarkMain {
             switch (args[i]) {
                 case "--events" -> {
                     if (i + 1 < args.length) {
-                        events = Math.max(100, Integer.parseInt(args[++i]));
+                        events = Math.max(100L, Long.parseLong(args[++i]));
                     }
                 }
                 case "--backend" -> {
                     if (i + 1 < args.length) {
                         backend = args[++i].trim().toLowerCase();
+                    }
+                }
+                case "--batch-size" -> {
+                    if (i + 1 < args.length) {
+                        batchSize = Math.max(1_000, Integer.parseInt(args[++i]));
                     }
                 }
                 case "--no-major" -> runMajor = false;
@@ -63,6 +72,12 @@ public final class AssociativeBenchmarkMain {
             }
         }
 
+        if (events < 0) {
+            events = ("pg".equals(backend) || "postgres".equals(backend) || "postgresql".equals(backend) || "stream".equals(backend))
+                    ? 10_000_000L
+                    : 100_000L;
+        }
+
         BenchmarkConfig base = BenchmarkConfig.defaultScale(events);
         BenchmarkConfig config = new BenchmarkConfig(
                 base.totalEvents(),
@@ -70,11 +85,15 @@ public final class AssociativeBenchmarkMain {
                 base.incrementalWrites(),
                 base.queryRepeats(),
                 runMajor,
+                batchSize,
                 base.seed()
         );
 
         AssociativeBenchmarkRunner runner = new AssociativeBenchmarkRunner();
-        if ("pg".equals(backend) || "postgres".equals(backend) || "postgresql".equals(backend)) {
+        if ("stream".equals(backend)) {
+            StreamingStressReport report = runner.runStreamingEncoderStress(config.totalEvents(), config.batchSize(), config.seed());
+            System.out.println(report.formatMarkdown());
+        } else if ("pg".equals(backend) || "postgres".equals(backend) || "postgresql".equals(backend)) {
             runPostgresBenchmark(runner, config, keepData);
         } else {
             runJsonlBenchmark(runner, config, keepData);
@@ -133,9 +152,10 @@ public final class AssociativeBenchmarkMain {
             PostgresAssociativeMemoryRepository assocRepo = new PostgresAssociativeMemoryRepository(ds, pgConfig);
 
             try {
-                BenchmarkReport report = runner.run(
-                        "PostgreSQL 16 (Single-Round-Trip Recursive CTE)",
-                        benchNamespace,
+                BenchmarkReport report = runner.runPostgresStreaming(
+                        "PostgreSQL 16 (COPY Streaming + Bounded Recursive CTE)",
+                        ds,
+                        pgConfig,
                         memoryRepo,
                         timelineRepo,
                         assocRepo,

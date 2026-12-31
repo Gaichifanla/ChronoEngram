@@ -54,16 +54,20 @@ CREATE TABLE IF NOT EXISTS assoc_engram_postings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_assoc_postings_lookup
-    ON assoc_engram_postings (namespace, unit_id, strength DESC);
+    ON assoc_engram_postings (namespace, unit_id, strength DESC, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_assoc_postings_event
     ON assoc_engram_postings (namespace, event_id);
 
--- 4. LSM-style background consolidation watermark and compaction state
+-- 4. LSM-style background consolidation watermark, compaction state, and O(1) engram counter
 CREATE TABLE IF NOT EXISTS assoc_compaction_state (
     namespace                 VARCHAR(128) PRIMARY KEY,
     last_processed_learned_at TIMESTAMPTZ,
     last_compacted_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     last_major_at             TIMESTAMPTZ,
-    runs_count                BIGINT       NOT NULL DEFAULT 0
+    runs_count                BIGINT       NOT NULL DEFAULT 0,
+    engram_count              BIGINT       NOT NULL DEFAULT 0
 );
+
+ALTER TABLE assoc_compaction_state
+    ADD COLUMN IF NOT EXISTS engram_count BIGINT NOT NULL DEFAULT 0;

@@ -91,6 +91,58 @@ public class AssociativeConsolidator {
         return consolidate(true);
     }
 
+    /**
+     * Zero-full-event-load Major maintenance pass for 10M+ scale databases (after Minor watermark weaving):
+     * cleans orphan postings, runs in-database global weight recalibration, prunes Hub/weak/excess-fan-out synapses,
+     * and compacts storage degree & engram counters without loading millions of MemoryEvents into JVM heap.
+     */
+    public ConsolidationReport consolidateMajorInPlace() throws IOException {
+        if (!running.compareAndSet(false, true)) {
+            CompactionState current = associativeRepository.loadCompactionState();
+            return new ConsolidationReport(
+                    namespace, true, 0, 0, 0, 0, 0, 0, 0, false,
+                    current.lastProcessedLearnedAt(), 0L
+            );
+        }
+        long startedNs = System.nanoTime();
+        try {
+            Instant now = Instant.now();
+            CompactionState previousState = associativeRepository.loadCompactionState();
+            int orphanPostingsRemoved = associativeRepository.pruneDeletedEventPostings(Set.of());
+            long globalDocs = Math.max(1L, associativeRepository.countEngrams());
+
+            Set<String> hubUnitIds = associativeRepository.loadAllUnits().stream()
+                    .filter(u -> AssociativeMemoryEngine.isHub(u, globalDocs))
+                    .map(MemoryUnit::id)
+                    .collect(Collectors.toSet());
+
+            int recalibratedSynapses = associativeRepository
+                    .recalibrateWeightsInPlace(globalDocs, hubUnitIds, MIN_PRUNE_WEIGHT)
+                    .orElse(0);
+            int prunedSynapses = associativeRepository.pruneHubAndWeakSynapses(
+                    hubUnitIds, MIN_PRUNE_WEIGHT, MAX_OUTGOING_PER_UNIT
+            );
+            boolean storageCompacted = associativeRepository.compactStorage();
+
+            CompactionState nextState = new CompactionState(
+                    previousState.lastProcessedLearnedAt(),
+                    now,
+                    now,
+                    previousState.runsCount() + 1
+            );
+            associativeRepository.saveCompactionState(nextState);
+
+            long elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L;
+            return new ConsolidationReport(
+                    namespace, true, 0, 0, 0, 0,
+                    recalibratedSynapses, prunedSynapses, orphanPostingsRemoved,
+                    storageCompacted, previousState.lastProcessedLearnedAt(), elapsedMs
+            );
+        } finally {
+            running.set(false);
+        }
+    }
+
     public ConsolidationReport consolidate(boolean major) throws IOException {
         if (!running.compareAndSet(false, true)) {
             CompactionState current = associativeRepository.loadCompactionState();
@@ -260,34 +312,41 @@ public class AssociativeConsolidator {
                         .map(MemoryUnit::id)
                         .collect(Collectors.toSet());
 
-                // Globally recalibrate weights on all remaining non-hub synapses against true global doc_freq & totalDocs
-                List<Synapse> allSynapses = associativeRepository.loadAllSynapses();
-                List<Synapse> recalibrated = new ArrayList<>();
-                for (Synapse s : allSynapses) {
-                    if (hubUnitIds.contains(s.fromUnitId()) || hubUnitIds.contains(s.toUnitId())) {
-                        continue;
+                // Globally recalibrate weights: prefer zero-heap SQL set-based update on PostgreSQL
+                java.util.Optional<Integer> inPlaceUpdated = associativeRepository.recalibrateWeightsInPlace(
+                        globalDocs, hubUnitIds, MIN_PRUNE_WEIGHT
+                );
+                if (inPlaceUpdated.isPresent()) {
+                    recalibratedSynapses = inPlaceUpdated.get();
+                } else {
+                    List<Synapse> allSynapses = associativeRepository.loadAllSynapses();
+                    List<Synapse> recalibrated = new ArrayList<>();
+                    for (Synapse s : allSynapses) {
+                        if (hubUnitIds.contains(s.fromUnitId()) || hubUnitIds.contains(s.toUnitId())) {
+                            continue;
+                        }
+                        MemoryUnit from = unitsById.get(s.fromUnitId());
+                        MemoryUnit to = unitsById.get(s.toUnitId());
+                        if (from == null || to == null) {
+                            continue;
+                        }
+                        double boost = relationRecalibrationBoost(s.relationKind());
+                        double freshWeight = clampWeight(
+                                AssociativeMemoryEngine.directedWeight(
+                                        s.coActivationCount(), from.occurrenceCount(), to.occurrenceCount(), globalDocs
+                                ) * boost
+                        );
+                        if (freshWeight >= MIN_PRUNE_WEIGHT && Math.abs(freshWeight - s.weight()) >= 0.005) {
+                            recalibrated.add(new Synapse(
+                                    s.fromUnitId(), s.toUnitId(), s.relationKind(),
+                                    freshWeight, s.coActivationCount(), s.lastStrengthenedAt()
+                            ));
+                        }
                     }
-                    MemoryUnit from = unitsById.get(s.fromUnitId());
-                    MemoryUnit to = unitsById.get(s.toUnitId());
-                    if (from == null || to == null) {
-                        continue;
+                    if (!recalibrated.isEmpty()) {
+                        associativeRepository.upsertIncremental(List.of(), recalibrated, List.of());
+                        recalibratedSynapses = recalibrated.size();
                     }
-                    double boost = relationRecalibrationBoost(s.relationKind());
-                    double freshWeight = clampWeight(
-                            AssociativeMemoryEngine.directedWeight(
-                                    s.coActivationCount(), from.occurrenceCount(), to.occurrenceCount(), globalDocs
-                            ) * boost
-                    );
-                    if (freshWeight >= MIN_PRUNE_WEIGHT && Math.abs(freshWeight - s.weight()) >= 0.005) {
-                        recalibrated.add(new Synapse(
-                                s.fromUnitId(), s.toUnitId(), s.relationKind(),
-                                freshWeight, s.coActivationCount(), s.lastStrengthenedAt()
-                        ));
-                    }
-                }
-                if (!recalibrated.isEmpty()) {
-                    associativeRepository.upsertIncremental(List.of(), recalibrated, List.of());
-                    recalibratedSynapses = recalibrated.size();
                 }
 
                 prunedSynapses = associativeRepository.pruneHubAndWeakSynapses(

@@ -32,8 +32,8 @@ import java.util.stream.Collectors;
  */
 public class AssociativeMemoryEngine {
     public enum RecallMode {
-        FAST(2, 0.08, 10, 36, 0.72, 0.72, 0.015, 0.03),
-        DEEP(3, 0.03, 20, 64, 0.76, 0.75, 0.004, 0.012);
+        FAST(2, 0.08, 10, 36, 0.72, 0.72, 0.015, 0.03, 400),
+        DEEP(3, 0.03, 20, 64, 0.76, 0.75, 0.004, 0.012, 800);
 
         final int hops;
         final double minSynapseWeight;
@@ -43,6 +43,7 @@ public class AssociativeMemoryEngine {
         final double spreadFactor;
         final double minPropagation;
         final double minRecallScore;
+        final int postingCapPerUnit;
 
         RecallMode(
                 int hops,
@@ -52,7 +53,8 @@ public class AssociativeMemoryEngine {
                 double selfDecay,
                 double spreadFactor,
                 double minPropagation,
-                double minRecallScore
+                double minRecallScore,
+                int postingCapPerUnit
         ) {
             this.hops = hops;
             this.minSynapseWeight = minSynapseWeight;
@@ -62,6 +64,7 @@ public class AssociativeMemoryEngine {
             this.spreadFactor = spreadFactor;
             this.minPropagation = minPropagation;
             this.minRecallScore = minRecallScore;
+            this.postingCapPerUnit = postingCapPerUnit;
         }
     }
 
@@ -429,6 +432,7 @@ public class AssociativeMemoryEngine {
                 effectiveMode.selfDecay,
                 effectiveMode.spreadFactor,
                 effectiveMode.minPropagation,
+                effectiveMode.postingCapPerUnit,
                 fetchLimit
         );
 
@@ -599,12 +603,26 @@ public class AssociativeMemoryEngine {
             double contribution = sourceAct
                     * synapse.weight()
                     * mode.spreadFactor
-                    * idfRarity(target.occurrenceCount(), totalDocs);
+                    * idfRarity(target.occurrenceCount(), totalDocs)
+                    * typeConductivity(target.type());
             if (contribution >= mode.minPropagation) {
                 next.merge(target.id(), contribution, Double::sum);
             }
         }
         return topKCap(next, mode.activeUnitLimit);
+    }
+
+    static double typeConductivity(MemoryUnitType type) {
+        if (type == null) {
+            return 0.45;
+        }
+        return switch (type) {
+            case ENTITY -> 1.0;
+            case CONCEPT -> 0.95;
+            case FEATURE -> 0.45;
+            case THEME -> 0.40;
+            case SCHEMA -> 0.0;
+        };
     }
 
     private List<Synapse> buildIncrementalDirectedSynapses(
@@ -648,7 +666,7 @@ public class AssociativeMemoryEngine {
     static double directedWeight(long coCount, long fromDocFreq, long toDocFreq, long totalDocs) {
         double condProb = (double) coCount / (Math.max(1L, fromDocFreq) + 0.8);
         double idfB = idfRarity(toDocFreq, totalDocs);
-        double raw = condProb * (0.40 + 0.60 * idfB);
+        double raw = condProb * (0.25 + 0.75 * idfB);
         return Math.max(0.02, Math.min(0.99, raw));
     }
 

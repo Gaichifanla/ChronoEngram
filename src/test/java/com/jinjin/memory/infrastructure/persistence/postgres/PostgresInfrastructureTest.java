@@ -111,8 +111,8 @@ class PostgresInfrastructureTest {
         String unfiltered = PostgresAssociativeMemoryRepository.buildRecursiveSpreadSql(false);
         String filtered = PostgresAssociativeMemoryRepository.buildRecursiveSpreadSql(true);
 
-        assertEquals(13, countPlaceholders(unfiltered), "Unfiltered recursive CTE SQL must bind exactly 13 parameters");
-        assertEquals(14, countPlaceholders(filtered), "Relation-filtered recursive CTE SQL must bind exactly 14 parameters");
+        assertEquals(14, countPlaceholders(unfiltered), "Unfiltered recursive CTE SQL must bind exactly 14 parameters");
+        assertEquals(15, countPlaceholders(filtered), "Relation-filtered recursive CTE SQL must bind exactly 15 parameters");
 
         assertTrue(unfiltered.startsWith("WITH RECURSIVE "));
         assertTrue(unfiltered.contains("params AS MATERIALIZED"));
@@ -120,10 +120,26 @@ class PostgresInfrastructureTest {
         assertTrue(unfiltered.contains("e.to_unit_id <> sp.prev_unit_id"));
         assertTrue(unfiltered.contains("src_u.unit_type <> 'SCHEMA'"));
         assertTrue(unfiltered.contains("sp.hop < p.max_hops"));
-        assertTrue(unfiltered.contains("assoc_engram_postings po"));
+        assertTrue(unfiltered.contains("FROM assoc_engram_postings p2"));
+        assertTrue(unfiltered.contains("ORDER BY p2.strength DESC, p2.created_at DESC"));
         assertTrue(unfiltered.contains("NOT ev.deleted"));
         assertFalse(unfiltered.contains("s.relation_kind = ANY(?)"));
         assertTrue(filtered.contains("s.relation_kind = ANY(?)"));
+    }
+
+    @Test
+    void setBasedRecalibrateSqlAndCopyHelpersAreValid() {
+        String noHubs = PostgresAssociativeMemoryRepository.buildRecalibrateWeightsSql(false);
+        String withHubs = PostgresAssociativeMemoryRepository.buildRecalibrateWeightsSql(true);
+
+        assertEquals(4, countPlaceholders(noHubs));
+        assertEquals(6, countPlaceholders(withHubs));
+        assertTrue(noHubs.contains("UPDATE assoc_synapses s"));
+        assertTrue(withHubs.contains("s.from_unit_id = ANY(?)"));
+
+        assertEquals("a\\tb\\nc\\\\d", PostgresAssociativeBulkLoader.escapeCopy("a\tb\nc\\d"));
+        assertEquals("{\"Redis\",\"a\\\"b\"}", PostgresAssociativeBulkLoader.toPgTextArray(List.of("Redis", "a\"b")));
+        assertEquals("{}", PostgresAssociativeBulkLoader.toPgTextArray(List.of()));
     }
 
     private static long countPlaceholders(String sql) {
