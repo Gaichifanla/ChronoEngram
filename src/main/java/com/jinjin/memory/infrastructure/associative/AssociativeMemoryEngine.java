@@ -4,33 +4,53 @@ import com.jinjin.memory.domain.AssociativeMemoryStats;
 import com.jinjin.memory.domain.AssociativeRecallResult;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.MemoryUnit;
-import com.jinjin.memory.domain.MemoryUnitType;
 import com.jinjin.memory.domain.Synapse;
+import com.jinjin.memory.infrastructure.associative.AssociativeScoring.DirectedEdge;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.EngramPosting;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.ScoredEventId;
+import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.SpreadQuery;
 import com.jinjin.memory.infrastructure.util.SnowflakeIdGenerator;
 import com.jinjin.memory.infrastructure.util.TextNormalizer;
 
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
 /**
  * Database-native sparse associative memory engine.
  * Combines lossless persistent inverted postings (Unit -> Event) with directed PMI/conditional-probability
- * synapse spreading, hub suppression, and fast/deep recall modes.
+ * synapse spreading, hub suppression, lock-free read hot paths, and fast/deep recall modes.
  */
 public class AssociativeMemoryEngine {
+    private static final Logger LOGGER = Logger.getLogger(AssociativeMemoryEngine.class.getName());
+    private static final long TOUCH_FLUSH_DELAY_MS = 2_000L;
+    private static final int TOUCH_FLUSH_BATCH_THRESHOLD = 128;
+    private static final ScheduledExecutorService TOUCH_FLUSHER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "chrono-assoc-touch-flusher");
+        t.setDaemon(true);
+        return t;
+    });
+
     public enum RecallMode {
         FAST(2, 0.08, 10, 36, 0.72, 0.72, 0.015, 0.03, 400),
         DEEP(3, 0.03, 20, 64, 0.76, 0.75, 0.004, 0.012, 800);
@@ -66,6 +86,28 @@ public class AssociativeMemoryEngine {
             this.minRecallScore = minRecallScore;
             this.postingCapPerUnit = postingCapPerUnit;
         }
+
+        public SpreadQuery toSpreadQuery(
+                Map<String, Double> seedActivations,
+                long totalDocs,
+                Set<String> relationKinds,
+                int resultLimit
+        ) {
+            return new SpreadQuery(
+                    seedActivations,
+                    totalDocs,
+                    hops,
+                    relationKinds,
+                    minSynapseWeight,
+                    limitPerUnit,
+                    activeUnitLimit,
+                    selfDecay,
+                    spreadFactor,
+                    minPropagation,
+                    postingCapPerUnit,
+                    resultLimit
+            );
+        }
     }
 
     public record AssociativeCandidate(
@@ -78,13 +120,22 @@ public class AssociativeMemoryEngine {
     ) {
     }
 
-    private static final long HUB_MIN_DOC_FREQ = 20L;
-    private static final double HUB_MAX_CORPUS_RATIO = 0.12;
-    private static final int REBUILD_MAX_OUTGOING_PER_UNIT = 64;
+    public record ResolvedSeeds(
+            long totalDocs,
+            Map<String, Double> activations,
+            List<String> seedLabels,
+            Map<String, MemoryUnit> knownUnitsById
+    ) {
+        public boolean isEmpty() {
+            return activations == null || activations.isEmpty();
+        }
+    }
 
     private final AssociativeMemoryRepository repository;
     private final SparseUnitEncoder encoder;
     private final SnowflakeIdGenerator idGenerator = SnowflakeIdGenerator.defaultGenerator();
+    private final ConcurrentHashMap<String, LongAdder> pendingTouches = new ConcurrentHashMap<>();
+    private final AtomicBoolean flushScheduled = new AtomicBoolean(false);
 
     public AssociativeMemoryEngine(AssociativeMemoryRepository repository, SparseUnitEncoder encoder) {
         this.repository = repository;
@@ -126,38 +177,13 @@ public class AssociativeMemoryEngine {
         for (Map.Entry<String, EncodedUnit> entry : byNormLabel.entrySet()) {
             String normLabel = entry.getKey();
             EncodedUnit value = entry.getValue();
-            MemoryUnit existing = existingByNorm.get(normLabel);
-            MemoryUnit unit;
-            if (existing == null) {
-                unit = new MemoryUnit(
-                        idGenerator.nextIdString(),
-                        value.type(),
-                        value.label(),
-                        1L,
-                        0L,
-                        0.45,
-                        now,
-                        now
-                );
-            } else {
-                long occurrences = existing.occurrenceCount() + 1;
-                unit = new MemoryUnit(
-                        existing.id(),
-                        preferredType(existing.type(), value.type()),
-                        existing.label(),
-                        occurrences,
-                        existing.activationCount(),
-                        Math.min(0.99, 0.45 + Math.log1p(occurrences) / 12.0),
-                        existing.createdAt(),
-                        existing.lastActivatedAt()
-                );
-            }
+            MemoryUnit unit = mergeEncodedUnit(existingByNorm.get(normLabel), value, now);
             updatedUnits.add(unit);
             unitById.put(unit.id(), unit);
             strengthByUnitId.put(unit.id(), value.strength());
             normSq += value.strength() * value.strength();
 
-            if (!isHub(unit, totalDocs)) {
+            if (!AssociativeScoring.isHub(unit, totalDocs)) {
                 nonHubIds.add(unit.id());
             }
         }
@@ -221,31 +247,7 @@ public class AssociativeMemoryEngine {
                 List<Double> strengths = new ArrayList<>(encoded.size());
                 for (EncodedUnit value : encoded) {
                     String norm = TextNormalizer.normalize(value.label());
-                    MemoryUnit unit = unitsByNorm.get(norm);
-                    if (unit == null) {
-                        unit = new MemoryUnit(
-                                idGenerator.nextIdString(),
-                                value.type(),
-                                value.label(),
-                                1L,
-                                0L,
-                                0.45,
-                                now,
-                                now
-                        );
-                    } else {
-                        long occ = unit.occurrenceCount() + 1;
-                        unit = new MemoryUnit(
-                                unit.id(),
-                                preferredType(unit.type(), value.type()),
-                                unit.label(),
-                                occ,
-                                unit.activationCount(),
-                                Math.min(0.99, 0.45 + Math.log1p(occ) / 12.0),
-                                unit.createdAt(),
-                                unit.lastActivatedAt()
-                        );
-                    }
+                    MemoryUnit unit = mergeEncodedUnit(unitsByNorm.get(norm), value, now);
                     unitsByNorm.put(norm, unit);
                     unitsById.put(unit.id(), unit);
                     unitIds.add(unit.id());
@@ -265,11 +267,11 @@ public class AssociativeMemoryEngine {
         }
 
         // Second pass: count co-occurrences only between non-hub units and compute directed PMI weights
-        Map<String, Long> coCounts = new HashMap<>();
+        Map<DirectedEdge, Long> coCounts = new HashMap<>();
         for (List<String> unitIds : eventUnitLists) {
             List<String> filtered = unitIds.stream()
                     .distinct()
-                    .filter(id -> !isHub(unitsById.get(id), totalDocs))
+                    .filter(id -> !AssociativeScoring.isHub(unitsById.get(id), totalDocs))
                     .toList();
             for (int i = 0; i < filtered.size(); i++) {
                 String fromId = filtered.get(i);
@@ -277,42 +279,58 @@ public class AssociativeMemoryEngine {
                     if (i == j) {
                         continue;
                     }
-                    String toId = filtered.get(j);
-                    coCounts.merge(fromId + "->" + toId, 1L, Long::sum);
+                    coCounts.merge(new DirectedEdge(fromId, filtered.get(j)), 1L, Long::sum);
                 }
             }
         }
 
-        Map<String, List<Synapse>> outgoingByFrom = new HashMap<>();
-        for (Map.Entry<String, Long> entry : coCounts.entrySet()) {
-            String[] parts = entry.getKey().split("->", 2);
-            MemoryUnit from = unitsById.get(parts[0]);
-            MemoryUnit to = unitsById.get(parts[1]);
+        List<Synapse> rawSynapses = new ArrayList<>();
+        for (Map.Entry<DirectedEdge, Long> entry : coCounts.entrySet()) {
+            DirectedEdge edge = entry.getKey();
+            MemoryUnit from = unitsById.get(edge.fromUnitId());
+            MemoryUnit to = unitsById.get(edge.toUnitId());
             if (from == null || to == null) {
                 continue;
             }
             long coCount = entry.getValue();
-            double weight = directedWeight(coCount, from.occurrenceCount(), to.occurrenceCount(), totalDocs);
-            if (weight < 0.025) {
+            double weight = AssociativeScoring.directedWeight(coCount, from.occurrenceCount(), to.occurrenceCount(), totalDocs);
+            if (weight < AssociativeScoring.DEFAULT_MIN_SYNAPSE_WEIGHT) {
                 continue;
             }
-            outgoingByFrom.computeIfAbsent(from.id(), ignored -> new ArrayList<>())
-                    .add(new Synapse(from.id(), to.id(), Synapse.RELATION_CO_OCCUR, weight, coCount, now));
+            rawSynapses.add(new Synapse(from.id(), to.id(), Synapse.RELATION_CO_OCCUR, weight, coCount, now));
         }
 
-        List<Synapse> synapses = new ArrayList<>();
-        for (List<Synapse> edges : outgoingByFrom.values()) {
-            if (edges.size() > REBUILD_MAX_OUTGOING_PER_UNIT) {
-                edges.sort(Comparator.comparingDouble(Synapse::weight).reversed()
-                        .thenComparing(Comparator.comparingLong(Synapse::coActivationCount).reversed()));
-                synapses.addAll(edges.subList(0, REBUILD_MAX_OUTGOING_PER_UNIT));
-            } else {
-                synapses.addAll(edges);
-            }
-        }
-
+        List<Synapse> synapses = AssociativeScoring.capOutgoingSynapses(
+                rawSynapses, AssociativeScoring.DEFAULT_MAX_OUTGOING_PER_UNIT
+        );
         repository.replaceAll(List.copyOf(unitsById.values()), synapses, postings);
         return eventUnitLists.size();
+    }
+
+    private MemoryUnit mergeEncodedUnit(MemoryUnit existing, EncodedUnit incoming, Instant now) {
+        if (existing == null) {
+            return new MemoryUnit(
+                    idGenerator.nextIdString(),
+                    incoming.type(),
+                    incoming.label(),
+                    1L,
+                    0L,
+                    0.45,
+                    now,
+                    now
+            );
+        }
+        long occurrences = existing.occurrenceCount() + 1;
+        return new MemoryUnit(
+                existing.id(),
+                AssociativeScoring.preferredType(existing.type(), incoming.type()),
+                existing.label(),
+                occurrences,
+                existing.activationCount(),
+                AssociativeScoring.stabilityForDocFreq(occurrences),
+                existing.createdAt(),
+                existing.lastActivatedAt()
+        );
     }
 
     /**
@@ -338,16 +356,61 @@ public class AssociativeMemoryEngine {
             RecallMode mode,
             Set<String> relationKinds
     ) throws IOException {
+        if (limit <= 0) {
+            return List.of();
+        }
+        ResolvedSeeds resolved = resolveSeeds(query, explicitEntities);
+        if (resolved.isEmpty()) {
+            return List.of();
+        }
+        return recallCandidates(resolved, limit, mode, relationKinds);
+    }
+
+    /**
+     * AUTO-mode recall: resolves seed units once, executes FAST 2-hop spreading, and only escalates
+     * to DEEP 3-hop spreading reusing the exact same seeds when FAST hits are below topK.
+     */
+    public List<AssociativeCandidate> recallCandidatesAuto(
+            String query,
+            List<String> explicitEntities,
+            int topK,
+            int candidateLimit,
+            Set<String> relationKinds
+    ) throws IOException {
+        if (candidateLimit <= 0) {
+            return List.of();
+        }
+        ResolvedSeeds resolved = resolveSeeds(query, explicitEntities);
+        if (resolved.isEmpty()) {
+            return List.of();
+        }
+        List<AssociativeCandidate> fastHits = recallCandidates(resolved, candidateLimit, RecallMode.FAST, relationKinds);
+        if (fastHits.size() >= Math.max(1, topK)) {
+            return fastHits;
+        }
+        Map<String, AssociativeCandidate> merged = new LinkedHashMap<>();
+        for (AssociativeCandidate hit : fastHits) {
+            merged.put(hit.eventId(), hit);
+        }
+        for (AssociativeCandidate hit : recallCandidates(resolved, candidateLimit, RecallMode.DEEP, relationKinds)) {
+            merged.putIfAbsent(hit.eventId(), hit);
+        }
+        return List.copyOf(merged.values());
+    }
+
+    /**
+     * Resolves natural-language cue and explicit entity cues into initial IDF-weighted seed unit activations.
+     */
+    public ResolvedSeeds resolveSeeds(String query, List<String> explicitEntities) throws IOException {
         boolean hasQuery = query != null && !query.isBlank();
         boolean hasEntities = explicitEntities != null && !explicitEntities.isEmpty();
-        if ((!hasQuery && !hasEntities) || limit <= 0) {
-            return List.of();
+        if (!hasQuery && !hasEntities) {
+            return new ResolvedSeeds(0L, Map.of(), List.of(), Map.of());
         }
         long totalDocs = repository.countEngrams();
         if (totalDocs == 0) {
-            return List.of();
+            return new ResolvedSeeds(0L, Map.of(), List.of(), Map.of());
         }
-        RecallMode effectiveMode = mode == null ? RecallMode.FAST : mode;
 
         LinkedHashSet<String> queryTerms = new LinkedHashSet<>();
         if (hasQuery) {
@@ -380,7 +443,7 @@ public class AssociativeMemoryEngine {
             knownUnitsById.putIfAbsent(unit.id(), unit);
         }
         if (unitsByNorm.isEmpty()) {
-            return List.of();
+            return new ResolvedSeeds(totalDocs, Map.of(), List.of(), Map.of());
         }
 
         List<MemoryUnit> candidateUnits = List.copyOf(unitsByNorm.values());
@@ -393,7 +456,7 @@ public class AssociativeMemoryEngine {
             if (unit == null) {
                 continue;
             }
-            double initAct = 1.10 * idfRarity(unit.occurrenceCount(), totalDocs);
+            double initAct = 1.10 * AssociativeScoring.idfRarity(unit.occurrenceCount(), totalDocs);
             if (initAct >= 0.02) {
                 activations.merge(unit.id(), initAct, Math::max);
                 seedLabels.add(unit.label());
@@ -408,32 +471,34 @@ public class AssociativeMemoryEngine {
                 if (unit == null) {
                     continue;
                 }
-                double initAct = seed.strength() * idfRarity(unit.occurrenceCount(), totalDocs);
+                double initAct = seed.strength() * AssociativeScoring.idfRarity(unit.occurrenceCount(), totalDocs);
                 if (initAct >= 0.02) {
                     activations.merge(unit.id(), initAct, Math::max);
                     seedLabels.add(unit.label());
                 }
             }
         }
-        if (activations.isEmpty()) {
+        return new ResolvedSeeds(totalDocs, activations, seedLabels, knownUnitsById);
+    }
+
+    public List<AssociativeCandidate> recallCandidates(
+            ResolvedSeeds resolved,
+            int limit,
+            RecallMode mode,
+            Set<String> relationKinds
+    ) throws IOException {
+        if (resolved == null || resolved.isEmpty() || limit <= 0) {
             return List.of();
         }
+        RecallMode effectiveMode = mode == null ? RecallMode.FAST : mode;
+        long totalDocs = resolved.totalDocs();
+        Map<String, Double> activations = new LinkedHashMap<>(resolved.activations());
+        Map<String, MemoryUnit> knownUnitsById = new HashMap<>(resolved.knownUnitsById());
 
-        // Fast-path: single database round-trip (PostgreSQL WITH RECURSIVE CTE + inverted postings)
+        // Fast-path: single database round-trip (PostgreSQL WITH RECURSIVE CTE + bounded LATERAL postings)
         int fetchLimit = Math.max(limit * 2, 16);
-        java.util.Optional<List<ScoredEventId>> fastPath = repository.spreadAndScoreBySeeds(
-                activations,
-                totalDocs,
-                effectiveMode.hops,
-                relationKinds,
-                effectiveMode.minSynapseWeight,
-                effectiveMode.limitPerUnit,
-                effectiveMode.activeUnitLimit,
-                effectiveMode.selfDecay,
-                effectiveMode.spreadFactor,
-                effectiveMode.minPropagation,
-                effectiveMode.postingCapPerUnit,
-                fetchLimit
+        Optional<List<ScoredEventId>> fastPath = repository.spreadAndScoreBySeeds(
+                effectiveMode.toSpreadQuery(activations, totalDocs, relationKinds, fetchLimit)
         );
 
         List<ScoredEventId> scoredEvents;
@@ -469,7 +534,7 @@ public class AssociativeMemoryEngine {
             knownUnitsById.putAll(repository.findUnitsByIds(missingIds));
         }
 
-        List<String> distinctSeeds = seedLabels.stream().distinct().limit(4).toList();
+        List<String> distinctSeeds = resolved.seedLabels().stream().distinct().limit(4).toList();
         List<AssociativeCandidate> results = new ArrayList<>();
         for (ScoredEventId hit : scoredEvents) {
             if (hit.score() < effectiveMode.minRecallScore) {
@@ -485,7 +550,7 @@ public class AssociativeMemoryEngine {
                     .limit(8)
                     .toList();
             List<String> path = matchedUnits.stream()
-                    .sorted(Comparator.comparingInt(u -> pathOrder(u.type())))
+                    .sorted(Comparator.comparingInt(u -> AssociativeScoring.typeOrder(u.type())))
                     .map(MemoryUnit::label)
                     .distinct()
                     .limit(6)
@@ -499,24 +564,91 @@ public class AssociativeMemoryEngine {
             }
         }
 
-        // Lightweight plasticity bump on top activated units (no full rewrite, no dirty RECALL event)
+        // Lock-free async coalesced plasticity bump (zero DB/file writes on the recall hot path)
         if (!results.isEmpty()) {
-            Set<String> topUnitIds = scoredEvents.getFirst().matchedUnitIds().stream()
+            List<String> topUnitIds = scoredEvents.getFirst().matchedUnitIds().stream()
                     .limit(8)
-                    .collect(Collectors.toCollection(LinkedHashSet::new));
-            repository.touchActivatedUnits(topUnitIds, Instant.now());
+                    .toList();
+            recordAsyncUnitTouches(topUnitIds);
         }
         return results;
+    }
+
+    /**
+     * Flushes any coalesced read-path unit activation counts to the repository immediately.
+     */
+    public int flushPendingTouches() {
+        if (pendingTouches.isEmpty()) {
+            return 0;
+        }
+        Map<String, Long> snapshot = new LinkedHashMap<>();
+        for (String key : List.copyOf(pendingTouches.keySet())) {
+            LongAdder adder = pendingTouches.remove(key);
+            if (adder != null) {
+                long delta = adder.sum();
+                if (delta > 0L) {
+                    snapshot.put(key, delta);
+                }
+            }
+        }
+        if (snapshot.isEmpty()) {
+            return 0;
+        }
+        try {
+            repository.touchActivatedUnitCounts(snapshot, Instant.now());
+            return snapshot.size();
+        } catch (IOException e) {
+            LOGGER.log(Level.FINE, "异步刷盘 assoc_units 激活统计失败: " + e.getMessage(), e);
+            return 0;
+        }
+    }
+
+    public int pendingTouchCount() {
+        return pendingTouches.size();
+    }
+
+    private void recordAsyncUnitTouches(Collection<String> unitIds) {
+        if (unitIds == null || unitIds.isEmpty()) {
+            return;
+        }
+        for (String uid : unitIds) {
+            if (uid != null && !uid.isBlank()) {
+                pendingTouches.computeIfAbsent(uid, ignored -> new LongAdder()).increment();
+            }
+        }
+        long delayMs = pendingTouches.size() >= TOUCH_FLUSH_BATCH_THRESHOLD ? 0L : TOUCH_FLUSH_DELAY_MS;
+        if (flushScheduled.compareAndSet(false, true)) {
+            TOUCH_FLUSHER.schedule(() -> {
+                try {
+                    flushPendingTouches();
+                } finally {
+                    flushScheduled.set(false);
+                    if (!pendingTouches.isEmpty() && flushScheduled.compareAndSet(false, true)) {
+                        TOUCH_FLUSHER.schedule(() -> {
+                            try {
+                                flushPendingTouches();
+                            } finally {
+                                flushScheduled.set(false);
+                            }
+                        }, TOUCH_FLUSH_DELAY_MS, TimeUnit.MILLISECONDS);
+                    }
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        }
     }
 
     /**
      * CLI-compatible associative recall resolving candidates against active MemoryEvent records.
      */
     public List<AssociativeRecallResult> recall(String query, List<MemoryEvent> records, int limit) throws IOException {
-        List<AssociativeCandidate> candidates = recallCandidates(query, limit, RecallMode.FAST);
+        ResolvedSeeds resolved = resolveSeeds(query, List.of());
+        if (resolved.isEmpty()) {
+            return List.of();
+        }
+        List<AssociativeCandidate> candidates = recallCandidates(resolved, limit, RecallMode.FAST, Set.of());
         if (candidates.isEmpty()) {
-            // Auto-escalate to DEEP mode if FAST mode yields nothing
-            candidates = recallCandidates(query, limit, RecallMode.DEEP);
+            // Auto-escalate to DEEP mode reusing already-resolved seeds
+            candidates = recallCandidates(resolved, limit, RecallMode.DEEP, Set.of());
         }
         if (candidates.isEmpty()) {
             return List.of();
@@ -567,7 +699,7 @@ public class AssociativeMemoryEngine {
         List<String> frontier = current.keySet().stream()
                 .filter(uid -> {
                     MemoryUnit unit = knownUnitsById.get(uid);
-                    return unit == null || !isHub(unit, totalDocs);
+                    return unit == null || !AssociativeScoring.isHub(unit, totalDocs);
                 })
                 .toList();
         if (frontier.isEmpty()) {
@@ -596,33 +728,20 @@ public class AssociativeMemoryEngine {
 
         for (Synapse synapse : outgoing) {
             MemoryUnit target = knownUnitsById.get(synapse.toUnitId());
-            if (target == null || isHub(target, totalDocs)) {
+            if (target == null || AssociativeScoring.isHub(target, totalDocs)) {
                 continue;
             }
             double sourceAct = current.getOrDefault(synapse.fromUnitId(), 0.0);
             double contribution = sourceAct
                     * synapse.weight()
                     * mode.spreadFactor
-                    * idfRarity(target.occurrenceCount(), totalDocs)
-                    * typeConductivity(target.type());
+                    * AssociativeScoring.idfRarity(target.occurrenceCount(), totalDocs)
+                    * AssociativeScoring.typeConductivity(target.type());
             if (contribution >= mode.minPropagation) {
                 next.merge(target.id(), contribution, Double::sum);
             }
         }
         return topKCap(next, mode.activeUnitLimit);
-    }
-
-    static double typeConductivity(MemoryUnitType type) {
-        if (type == null) {
-            return 0.45;
-        }
-        return switch (type) {
-            case ENTITY -> 1.0;
-            case CONCEPT -> 0.95;
-            case FEATURE -> 0.45;
-            case THEME -> 0.40;
-            case SCHEMA -> 0.0;
-        };
     }
 
     private List<Synapse> buildIncrementalDirectedSynapses(
@@ -634,9 +753,9 @@ public class AssociativeMemoryEngine {
         if (nonHubIds.size() < 2) {
             return List.of();
         }
-        Map<String, Synapse> existingMap = new HashMap<>();
+        Map<DirectedEdge, Synapse> existingMap = new HashMap<>();
         for (Synapse s : repository.findSynapsesBetween(nonHubIds, Synapse.RELATION_CO_OCCUR)) {
-            existingMap.put(s.fromUnitId() + "->" + s.toUnitId(), s);
+            existingMap.put(DirectedEdge.of(s), s);
         }
 
         List<Synapse> updated = new ArrayList<>(nonHubIds.size() * (nonHubIds.size() - 1));
@@ -649,9 +768,11 @@ public class AssociativeMemoryEngine {
                 }
                 String toId = nonHubIds.get(j);
                 MemoryUnit toUnit = unitById.get(toId);
-                Synapse prev = existingMap.get(fromId + "->" + toId);
+                Synapse prev = existingMap.get(new DirectedEdge(fromId, toId));
                 long coCount = prev == null ? 1L : prev.coActivationCount() + 1L;
-                double weight = directedWeight(coCount, fromUnit.occurrenceCount(), toUnit.occurrenceCount(), totalDocs);
+                double weight = AssociativeScoring.directedWeight(
+                        coCount, fromUnit.occurrenceCount(), toUnit.occurrenceCount(), totalDocs
+                );
                 updated.add(new Synapse(fromId, toId, Synapse.RELATION_CO_OCCUR, weight, coCount, now));
             }
         }
@@ -659,37 +780,17 @@ public class AssociativeMemoryEngine {
     }
 
     /**
-     * Directed conditional-probability * IDF weight:
-     * w(A -> B) = (coCount / (docFreq(A) + 0.8)) * (0.4 + 0.6 * normalizedIdf(B))
-     * High when B specifically follows A; automatically tiny when A is a generic high-frequency term.
+     * Delegates to {@link AssociativeScoring#directedWeight(long, long, long, long)}.
      */
     static double directedWeight(long coCount, long fromDocFreq, long toDocFreq, long totalDocs) {
-        double condProb = (double) coCount / (Math.max(1L, fromDocFreq) + 0.8);
-        double idfB = idfRarity(toDocFreq, totalDocs);
-        double raw = condProb * (0.25 + 0.75 * idfB);
-        return Math.max(0.02, Math.min(0.99, raw));
+        return AssociativeScoring.directedWeight(coCount, fromDocFreq, toDocFreq, totalDocs);
     }
 
     /**
-     * Smooth IDF-like specificity in (0, 1], suppressing high-frequency terms without deleting them.
+     * Delegates to {@link AssociativeScoring#isHub(MemoryUnit, long)}.
      */
-    static double idfRarity(long docFreq, long totalDocs) {
-        long n = Math.max(2L, totalDocs);
-        long df = Math.max(1L, Math.min(docFreq, n));
-        double idf = Math.log1p((double) (n + 1) / (df + 1)) / Math.log1p((double) (n + 2) / 2.0);
-        return Math.max(0.15, Math.min(1.0, idf));
-    }
-
-    static boolean isHub(MemoryUnit unit, long totalDocs) {
-        if (unit == null) {
-            return true;
-        }
-        if (unit.type() == MemoryUnitType.SCHEMA) {
-            return true;
-        }
-        return totalDocs >= 30
-                && unit.occurrenceCount() >= HUB_MIN_DOC_FREQ
-                && ((double) unit.occurrenceCount() / totalDocs) > HUB_MAX_CORPUS_RATIO;
+    public static boolean isHub(MemoryUnit unit, long totalDocs) {
+        return AssociativeScoring.isHub(unit, totalDocs);
     }
 
     private static Map<String, Double> topKCap(Map<String, Double> scores, int limit) {
@@ -702,30 +803,6 @@ public class AssociativeMemoryEngine {
                         (left, right) -> left,
                         LinkedHashMap::new
                 ));
-    }
-
-    private static MemoryUnitType preferredType(MemoryUnitType existing, MemoryUnitType incoming) {
-        return typePriority(incoming) < typePriority(existing) ? incoming : existing;
-    }
-
-    private static int typePriority(MemoryUnitType type) {
-        return switch (type) {
-            case ENTITY -> 0;
-            case CONCEPT -> 1;
-            case FEATURE -> 2;
-            case THEME -> 3;
-            case SCHEMA -> 4;
-        };
-    }
-
-    private static int pathOrder(MemoryUnitType type) {
-        return switch (type) {
-            case ENTITY -> 0;
-            case CONCEPT -> 1;
-            case FEATURE -> 2;
-            case THEME -> 3;
-            case SCHEMA -> 4;
-        };
     }
 
     public interface ProgressListener {

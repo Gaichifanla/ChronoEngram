@@ -8,7 +8,6 @@ import com.jinjin.memory.infrastructure.persistence.MemoryRepository;
 
 import javax.sql.DataSource;
 import java.io.IOException;
-import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -17,6 +16,8 @@ import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -91,30 +92,8 @@ public class PostgresMemoryRepository implements MemoryRepository {
         if (records == null || records.isEmpty()) {
             return;
         }
-        try (Connection connection = dataSource.getConnection()) {
-            boolean previousAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try (PreparedStatement ps = connection.prepareStatement(UPSERT_SQL)) {
-                int batchCount = 0;
-                for (MemoryEvent record : records) {
-                    bindUpsert(connection, ps, record);
-                    ps.addBatch();
-                    batchCount++;
-                    if (batchCount % 500 == 0) {
-                        ps.executeBatch();
-                    }
-                }
-                ps.executeBatch();
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(previousAutoCommit);
-            }
-        } catch (SQLException e) {
-            throw new IOException("写入 PostgreSQL memory_events 失败: " + e.getMessage(), e);
-        }
+        PostgresJdbc.inTransactionVoid(dataSource, "写入 PostgreSQL memory_events 失败",
+                connection -> PostgresJdbc.executeBatch(connection, UPSERT_SQL, records, this::bindUpsert));
     }
 
     @Override
@@ -135,43 +114,19 @@ public class PostgresMemoryRepository implements MemoryRepository {
     @Override
     public void rewrite(List<MemoryEvent> records) throws IOException {
         String deleteSql = "DELETE FROM memory_events WHERE namespace = ? AND user_id = ? AND agent_id = ?";
-        try (Connection connection = dataSource.getConnection()) {
-            boolean previousAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                try (PreparedStatement del = connection.prepareStatement(deleteSql)) {
-                    del.setString(1, namespace);
-                    del.setString(2, userId);
-                    del.setString(3, agentId);
-                    del.executeUpdate();
-                }
-                if (records != null && !records.isEmpty()) {
-                    try (PreparedStatement ps = connection.prepareStatement(UPSERT_SQL)) {
-                        int count = 0;
-                        for (MemoryEvent record : records) {
-                            bindUpsert(connection, ps, record);
-                            ps.addBatch();
-                            if (++count % 500 == 0) {
-                                ps.executeBatch();
-                            }
-                        }
-                        ps.executeBatch();
-                    }
-                }
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(previousAutoCommit);
+        PostgresJdbc.inTransactionVoid(dataSource, "重写 PostgreSQL memory_events 失败", connection -> {
+            try (PreparedStatement del = connection.prepareStatement(deleteSql)) {
+                del.setString(1, namespace);
+                del.setString(2, userId);
+                del.setString(3, agentId);
+                del.executeUpdate();
             }
-        } catch (SQLException e) {
-            throw new IOException("重写 PostgreSQL memory_events 失败: " + e.getMessage(), e);
-        }
+            PostgresJdbc.executeBatch(connection, UPSERT_SQL, records, this::bindUpsert);
+        });
     }
 
     @Override
-    public Map<String, MemoryEvent> findByIds(java.util.Collection<String> ids) throws IOException {
+    public Map<String, MemoryEvent> findByIds(Collection<String> ids) throws IOException {
         if (ids == null || ids.isEmpty()) {
             return Map.of();
         }
@@ -183,8 +138,8 @@ public class PostgresMemoryRepository implements MemoryRepository {
             ps.setString(1, namespace);
             ps.setString(2, userId);
             ps.setString(3, agentId);
-            ps.setArray(4, connection.createArrayOf("varchar", ids.toArray(String[]::new)));
-            Map<String, MemoryEvent> map = new java.util.LinkedHashMap<>();
+            ps.setArray(4, PostgresJdbc.toVarcharArray(connection, ids));
+            Map<String, MemoryEvent> map = new LinkedHashMap<>();
             for (MemoryEvent event : readEvents(ps)) {
                 map.put(event.id(), event);
             }
@@ -277,7 +232,7 @@ public class PostgresMemoryRepository implements MemoryRepository {
     }
 
     @Override
-    public List<MemoryEvent> findByTopicKeys(java.util.Collection<String> topicKeys) throws IOException {
+    public List<MemoryEvent> findByTopicKeys(Collection<String> topicKeys) throws IOException {
         if (topicKeys == null || topicKeys.isEmpty()) {
             return List.of();
         }
@@ -289,7 +244,7 @@ public class PostgresMemoryRepository implements MemoryRepository {
             ps.setString(1, namespace);
             ps.setString(2, userId);
             ps.setString(3, agentId);
-            ps.setArray(4, connection.createArrayOf("text", topicKeys.toArray(String[]::new)));
+            ps.setArray(4, PostgresJdbc.toTextArray(connection, topicKeys));
             return readEvents(ps);
         } catch (SQLException e) {
             throw new IOException("按主题批量查询 memory_events 失败: " + e.getMessage(), e);
@@ -317,36 +272,24 @@ public class PostgresMemoryRepository implements MemoryRepository {
             return 0;
         }
         String sql = "UPDATE memory_events SET embedding = CAST(? AS vector) WHERE id = ? AND namespace = ? AND user_id = ? AND agent_id = ?";
-        try (Connection connection = dataSource.getConnection()) {
-            boolean previousAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try (PreparedStatement ps = connection.prepareStatement(sql)) {
-                int updated = 0;
-                for (Map.Entry<String, List<Double>> entry : embeddingsById.entrySet()) {
-                    String literal = PgVectorCodec.encode(entry.getValue());
-                    if (literal == null) {
-                        continue;
-                    }
-                    ps.setString(1, literal);
+        List<Map.Entry<String, String>> encodedEntries = new ArrayList<>();
+        for (Map.Entry<String, List<Double>> entry : embeddingsById.entrySet()) {
+            String literal = PgVectorCodec.encode(entry.getValue());
+            if (literal != null) {
+                encodedEntries.add(Map.entry(entry.getKey(), literal));
+            }
+        }
+        if (encodedEntries.isEmpty()) {
+            return 0;
+        }
+        return PostgresJdbc.inTransaction(dataSource, "批量更新 embedding 失败",
+                connection -> PostgresJdbc.executeBatch(connection, sql, encodedEntries, (conn, ps, entry) -> {
+                    ps.setString(1, entry.getValue());
                     ps.setString(2, entry.getKey());
                     ps.setString(3, namespace);
                     ps.setString(4, userId);
                     ps.setString(5, agentId);
-                    ps.addBatch();
-                    updated++;
-                }
-                ps.executeBatch();
-                connection.commit();
-                return updated;
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(previousAutoCommit);
-            }
-        } catch (SQLException e) {
-            throw new IOException("批量更新 embedding 失败: " + e.getMessage(), e);
-        }
+                }));
     }
 
     /**
@@ -454,7 +397,7 @@ public class PostgresMemoryRepository implements MemoryRepository {
 
     public Map<String, Long> countActiveByNamespace() throws IOException {
         String sql = "SELECT namespace, COUNT(*) AS cnt FROM memory_events WHERE NOT deleted GROUP BY namespace ORDER BY namespace ASC";
-        Map<String, Long> result = new java.util.LinkedHashMap<>();
+        Map<String, Long> result = new LinkedHashMap<>();
         try (Connection connection = dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
@@ -476,15 +419,15 @@ public class PostgresMemoryRepository implements MemoryRepository {
         ps.setString(2, namespace);
         ps.setString(3, userId);
         ps.setString(4, agentId);
-        ps.setString(5, safe(record.topicKey()));
+        ps.setString(5, PostgresJdbc.safe(record.topicKey()));
         ps.setString(6, record.eventType().name());
-        ps.setString(7, safe(record.title()));
-        ps.setString(8, safe(record.content()));
-        ps.setArray(9, toTextArray(connection, record.tags()));
-        ps.setArray(10, toTextArray(connection, record.entities()));
-        ps.setString(11, safe(record.schemaLabel()));
-        ps.setString(12, safe(record.themeLabel()));
-        ps.setString(13, safe(record.conceptLabel()));
+        ps.setString(7, PostgresJdbc.safe(record.title()));
+        ps.setString(8, PostgresJdbc.safe(record.content()));
+        ps.setArray(9, PostgresJdbc.toTextArray(connection, record.tags()));
+        ps.setArray(10, PostgresJdbc.toTextArray(connection, record.entities()));
+        ps.setString(11, PostgresJdbc.safe(record.schemaLabel()));
+        ps.setString(12, PostgresJdbc.safe(record.themeLabel()));
+        ps.setString(13, PostgresJdbc.safe(record.conceptLabel()));
         String vectorLiteral = PgVectorCodec.encode(record.embedding());
         if (vectorLiteral == null) {
             ps.setNull(14, Types.VARCHAR);
@@ -494,10 +437,10 @@ public class PostgresMemoryRepository implements MemoryRepository {
         ps.setTimestamp(15, Timestamp.from(record.occurredTime().start()));
         ps.setTimestamp(16, Timestamp.from(record.occurredTime().end()));
         ps.setString(17, record.occurredTime().precision().name());
-        ps.setString(18, safe(record.occurredTime().originalExpression()));
+        ps.setString(18, PostgresJdbc.safe(record.occurredTime().originalExpression()));
         ps.setDouble(19, record.occurredTime().confidence());
         ps.setTimestamp(20, Timestamp.from(record.learnedAt()));
-        ps.setString(21, safe(record.source()));
+        ps.setString(21, PostgresJdbc.safe(record.source()));
         ps.setDouble(22, record.confidence());
         ps.setBoolean(23, record.deleted());
     }
@@ -520,58 +463,27 @@ public class PostgresMemoryRepository implements MemoryRepository {
                 occurredStart,
                 occurredEnd,
                 precision,
-                safe(rs.getString("occurred_expression")),
+                PostgresJdbc.safe(rs.getString("occurred_expression")),
                 rs.getDouble("occurred_confidence")
         );
         return new MemoryEvent(
                 rs.getString("id"),
-                safe(rs.getString("topic_key")),
+                PostgresJdbc.safe(rs.getString("topic_key")),
                 EventType.valueOf(rs.getString("event_type")),
-                safe(rs.getString("title")),
-                safe(rs.getString("content")),
-                fromTextArray(rs.getArray("tags")),
-                fromTextArray(rs.getArray("entities")),
-                safe(rs.getString("schema_label")),
-                safe(rs.getString("theme_label")),
-                safe(rs.getString("concept_label")),
+                PostgresJdbc.safe(rs.getString("title")),
+                PostgresJdbc.safe(rs.getString("content")),
+                PostgresJdbc.fromStringArray(rs.getArray("tags")),
+                PostgresJdbc.fromStringArray(rs.getArray("entities")),
+                PostgresJdbc.safe(rs.getString("schema_label")),
+                PostgresJdbc.safe(rs.getString("theme_label")),
+                PostgresJdbc.safe(rs.getString("concept_label")),
                 PgVectorCodec.decode(rs.getString("embedding_text")),
                 occurredTime,
                 rs.getTimestamp("learned_at").toInstant(),
-                safe(rs.getString("source")),
+                PostgresJdbc.safe(rs.getString("source")),
                 rs.getDouble("confidence"),
                 rs.getBoolean("deleted")
         );
-    }
-
-    private static Array toTextArray(Connection connection, List<String> values) throws SQLException {
-        String[] array = (values == null || values.isEmpty())
-                ? new String[0]
-                : values.toArray(String[]::new);
-        return connection.createArrayOf("text", array);
-    }
-
-    private static List<String> fromTextArray(Array sqlArray) throws SQLException {
-        if (sqlArray == null) {
-            return List.of();
-        }
-        Object raw = sqlArray.getArray();
-        if (raw instanceof String[] strings) {
-            return List.of(strings);
-        }
-        if (raw instanceof Object[] objects) {
-            List<String> list = new ArrayList<>(objects.length);
-            for (Object item : objects) {
-                if (item != null) {
-                    list.add(item.toString());
-                }
-            }
-            return List.copyOf(list);
-        }
-        return List.of();
-    }
-
-    private static String safe(String value) {
-        return value == null ? "" : value;
     }
 
     public record ScoredEvent(MemoryEvent event, double similarity) {

@@ -8,12 +8,9 @@ import com.jinjin.memory.infrastructure.util.Json;
 import com.jinjin.memory.infrastructure.util.TextNormalizer;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.List;
 import java.time.Instant;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -32,48 +29,21 @@ public class JsonlMemoryRepository implements MemoryRepository {
 
     @Override
     public void appendAll(List<MemoryEvent> records) throws IOException {
-        ensureDataFile();
-        StringBuilder builder = new StringBuilder();
-        for (MemoryEvent record : records) {
-            builder.append(toJsonLine(record)).append(System.lineSeparator());
+        if (records == null || records.isEmpty()) {
+            return;
         }
-        Files.writeString(dataFile, builder.toString(), StandardCharsets.UTF_8,
-                java.nio.file.StandardOpenOption.CREATE,
-                java.nio.file.StandardOpenOption.APPEND);
+        JsonlFileStore.appendLines(dataFile, records.stream().map(this::toJsonLine).toList());
     }
 
     @Override
     public List<MemoryEvent> load() throws IOException {
-        if (!Files.exists(dataFile)) {
-            return List.of();
-        }
-
-        List<MemoryEvent> records = new ArrayList<>();
-        for (String line : Files.readAllLines(dataFile, StandardCharsets.UTF_8)) {
-            if (!line.isBlank()) {
-                records.add(fromJsonLine(line));
-            }
-        }
-        return records;
+        return JsonlFileStore.readLines(dataFile, this::fromJsonLine);
     }
 
     @Override
     public void rewrite(List<MemoryEvent> records) throws IOException {
-        ensureDataFile();
-        StringBuilder builder = new StringBuilder();
-        for (MemoryEvent record : records) {
-            builder.append(toJsonLine(record)).append(System.lineSeparator());
-        }
-        Files.writeString(dataFile, builder.toString(), StandardCharsets.UTF_8,
-                java.nio.file.StandardOpenOption.CREATE,
-                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING);
-    }
-
-    private void ensureDataFile() throws IOException {
-        Path parent = dataFile.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
+        List<String> lines = records == null ? List.of() : records.stream().map(this::toJsonLine).toList();
+        JsonlFileStore.writeLines(dataFile, lines);
     }
 
     private String toJsonLine(MemoryEvent record) {

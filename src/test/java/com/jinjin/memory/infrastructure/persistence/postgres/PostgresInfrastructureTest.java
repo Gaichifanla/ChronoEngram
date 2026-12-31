@@ -137,6 +137,11 @@ class PostgresInfrastructureTest {
         assertTrue(noHubs.contains("UPDATE assoc_synapses s"));
         assertTrue(withHubs.contains("s.from_unit_id = ANY(?)"));
 
+        String hubSql = PostgresAssociativeMemoryRepository.buildFindHubUnitIdsSql();
+        assertEquals(3, countPlaceholders(hubSql));
+        assertTrue(hubSql.contains("unit_type = 'SCHEMA'"));
+        assertTrue(hubSql.contains("doc_freq >= 20"));
+
         assertEquals("a\\tb\\nc\\\\d", PostgresAssociativeBulkLoader.escapeCopy("a\tb\nc\\d"));
         assertEquals("{\"Redis\",\"a\\\"b\"}", PostgresAssociativeBulkLoader.toPgTextArray(List.of("Redis", "a\"b")));
         assertEquals("{}", PostgresAssociativeBulkLoader.toPgTextArray(List.of()));

@@ -78,37 +78,13 @@ public class PostgresMemoryTimelineRepository implements MemoryTimelineRepositor
     @Override
     public void replaceAll(List<MemoryEventRelation> relations) throws IOException {
         String deleteSql = "DELETE FROM memory_event_relations WHERE namespace = ?";
-        try (Connection connection = dataSource.getConnection()) {
-            boolean previousAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                try (PreparedStatement del = connection.prepareStatement(deleteSql)) {
-                    del.setString(1, namespace);
-                    del.executeUpdate();
-                }
-                if (relations != null && !relations.isEmpty()) {
-                    try (PreparedStatement ps = connection.prepareStatement(INSERT_SQL)) {
-                        int count = 0;
-                        for (MemoryEventRelation relation : relations) {
-                            bind(ps, relation);
-                            ps.addBatch();
-                            if (++count % 500 == 0) {
-                                ps.executeBatch();
-                            }
-                        }
-                        ps.executeBatch();
-                    }
-                }
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(previousAutoCommit);
+        PostgresJdbc.inTransactionVoid(dataSource, "替换 PostgreSQL memory_event_relations 失败", connection -> {
+            try (PreparedStatement del = connection.prepareStatement(deleteSql)) {
+                del.setString(1, namespace);
+                del.executeUpdate();
             }
-        } catch (SQLException e) {
-            throw new IOException("替换 PostgreSQL memory_event_relations 失败: " + e.getMessage(), e);
-        }
+            PostgresJdbc.executeBatch(connection, INSERT_SQL, relations, (conn, ps, relation) -> bind(ps, relation));
+        });
     }
 
     private void bind(PreparedStatement ps, MemoryEventRelation relation) throws SQLException {

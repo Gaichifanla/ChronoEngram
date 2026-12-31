@@ -7,6 +7,7 @@ import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.MemoryEventRelation;
 import com.jinjin.memory.domain.MemoryUnit;
 import com.jinjin.memory.domain.Synapse;
+import com.jinjin.memory.infrastructure.associative.AssociativeScoring.DirectedEdge;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository.EngramPosting;
 import com.jinjin.memory.infrastructure.persistence.MemoryRepository;
@@ -15,14 +16,13 @@ import com.jinjin.memory.infrastructure.persistence.MemoryTimelineRepository;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -41,8 +41,8 @@ import java.util.stream.Collectors;
 public class AssociativeConsolidator {
     public static final int DEFAULT_MINOR_BATCH_LIMIT = 500;
     public static final int MAX_BRIDGE_UNITS_PER_EVENT = 6;
-    public static final int MAX_OUTGOING_PER_UNIT = 64;
-    public static final double MIN_PRUNE_WEIGHT = 0.025;
+    public static final int MAX_OUTGOING_PER_UNIT = AssociativeScoring.DEFAULT_MAX_OUTGOING_PER_UNIT;
+    public static final double MIN_PRUNE_WEIGHT = AssociativeScoring.DEFAULT_MIN_SYNAPSE_WEIGHT;
 
     private static final double TEMPORAL_FORWARD_BOOST = 0.90;
     private static final double TEMPORAL_BACKWARD_BOOST = 0.65;
@@ -91,10 +91,59 @@ public class AssociativeConsolidator {
         return consolidate(true);
     }
 
+    public int flushPendingTouches() {
+        return associativeEngine.flushPendingTouches();
+    }
+
+    /**
+     * Production-safe entry point for scheduled consolidation:
+     * - For Minor cycles: runs watermark-incremental Minor consolidation.
+     * - For Major cycles on SQL-backed repositories (PostgreSQL): drains pending Minor batches first
+     *   (bounded) so TEMPORAL/CORRECTION edges stay fresh, then runs zero-heap consolidateMajorInPlace()
+     *   without loading millions of MemoryEvents or MemoryUnits into JVM heap.
+     * - For Major cycles on JSONL: runs full consolidate(true).
+     */
+    public ConsolidationReport consolidateSmart(boolean major) throws IOException {
+        if (!major || !associativeRepository.supportsInPlaceMajorCompaction()) {
+            return consolidate(major);
+        }
+        int totalScanned = 0;
+        int totalBackfilled = 0;
+        int totalTemporal = 0;
+        int totalCorrection = 0;
+        long minorElapsed = 0L;
+        for (int pass = 0; pass < 8; pass++) {
+            ConsolidationReport minor = consolidateMinor();
+            totalScanned += minor.scannedEvents();
+            totalBackfilled += minor.backfilledEvents();
+            totalTemporal += minor.temporalSynapsesUpserted();
+            totalCorrection += minor.correctionSynapsesUpserted();
+            minorElapsed += minor.elapsedMs();
+            if (minor.scannedEvents() < minorBatchLimit) {
+                break;
+            }
+        }
+        ConsolidationReport maint = consolidateMajorInPlace();
+        return new ConsolidationReport(
+                maint.namespace(),
+                true,
+                totalScanned,
+                totalBackfilled,
+                totalTemporal,
+                totalCorrection,
+                maint.recalibratedSynapses(),
+                maint.prunedSynapses(),
+                maint.orphanPostingsRemoved(),
+                maint.storageCompacted(),
+                maint.newWatermark(),
+                minorElapsed + maint.elapsedMs()
+        );
+    }
+
     /**
      * Zero-full-event-load Major maintenance pass for 10M+ scale databases (after Minor watermark weaving):
-     * cleans orphan postings, runs in-database global weight recalibration, prunes Hub/weak/excess-fan-out synapses,
-     * and compacts storage degree & engram counters without loading millions of MemoryEvents into JVM heap.
+     * cleans orphan postings, queries Hub IDs directly in SQL, runs in-database global weight recalibration,
+     * prunes Hub/weak/excess-fan-out synapses, and compacts storage degree & engram counters with O(1) JVM heap.
      */
     public ConsolidationReport consolidateMajorInPlace() throws IOException {
         if (!running.compareAndSet(false, true)) {
@@ -111,10 +160,7 @@ public class AssociativeConsolidator {
             int orphanPostingsRemoved = associativeRepository.pruneDeletedEventPostings(Set.of());
             long globalDocs = Math.max(1L, associativeRepository.countEngrams());
 
-            Set<String> hubUnitIds = associativeRepository.loadAllUnits().stream()
-                    .filter(u -> AssociativeMemoryEngine.isHub(u, globalDocs))
-                    .map(MemoryUnit::id)
-                    .collect(Collectors.toSet());
+            Set<String> hubUnitIds = associativeRepository.findHubUnitIds(globalDocs);
 
             int recalibratedSynapses = associativeRepository
                     .recalibrateWeightsInPlace(globalDocs, hubUnitIds, MIN_PRUNE_WEIGHT)
@@ -248,8 +294,8 @@ public class AssociativeConsolidator {
             }
 
             // 4. Weave cross-event TEMPORAL synapses along sequential same-topic events
-            Map<String, Long> temporalEdgeCounts = new LinkedHashMap<>();
-            Map<String, Double> temporalBoostByEdge = new HashMap<>();
+            Map<DirectedEdge, Long> temporalEdgeCounts = new LinkedHashMap<>();
+            Map<DirectedEdge, Double> temporalBoostByEdge = new HashMap<>();
             Map<String, List<MemoryEvent>> byTopic = topicEvents.stream()
                     .filter(e -> !e.deleted() && e.topicKey() != null && !e.topicKey().isBlank())
                     .collect(Collectors.groupingBy(MemoryEvent::topicKey, LinkedHashMap::new, Collectors.toList()));
@@ -275,8 +321,8 @@ public class AssociativeConsolidator {
             );
 
             // 5. Weave cross-event CORRECTION synapses (old observation -> revised correction/update)
-            Map<String, Long> correctionEdgeCounts = new LinkedHashMap<>();
-            Map<String, Double> correctionBoostByEdge = new HashMap<>();
+            Map<DirectedEdge, Long> correctionEdgeCounts = new LinkedHashMap<>();
+            Map<DirectedEdge, Double> correctionBoostByEdge = new HashMap<>();
             for (MemoryEventRelation rel : relevantRelations) {
                 List<String> oldUnits = topNonHubUnits(postingsByEvent.get(rel.fromEventId()), unitsById, totalDocs);
                 List<String> newUnits = topNonHubUnits(postingsByEvent.get(rel.toEventId()), unitsById, totalDocs);
@@ -308,12 +354,12 @@ public class AssociativeConsolidator {
                 // Refresh totalDocs after orphan cleanup
                 long globalDocs = Math.max(1L, associativeRepository.countEngrams());
                 Set<String> hubUnitIds = unitsById.values().stream()
-                        .filter(u -> AssociativeMemoryEngine.isHub(u, globalDocs))
+                        .filter(u -> AssociativeScoring.isHub(u, globalDocs))
                         .map(MemoryUnit::id)
                         .collect(Collectors.toSet());
 
                 // Globally recalibrate weights: prefer zero-heap SQL set-based update on PostgreSQL
-                java.util.Optional<Integer> inPlaceUpdated = associativeRepository.recalibrateWeightsInPlace(
+                Optional<Integer> inPlaceUpdated = associativeRepository.recalibrateWeightsInPlace(
                         globalDocs, hubUnitIds, MIN_PRUNE_WEIGHT
                 );
                 if (inPlaceUpdated.isPresent()) {
@@ -331,8 +377,8 @@ public class AssociativeConsolidator {
                             continue;
                         }
                         double boost = relationRecalibrationBoost(s.relationKind());
-                        double freshWeight = clampWeight(
-                                AssociativeMemoryEngine.directedWeight(
+                        double freshWeight = AssociativeScoring.clampWeight(
+                                AssociativeScoring.directedWeight(
                                         s.coActivationCount(), from.occurrenceCount(), to.occurrenceCount(), globalDocs
                                 ) * boost
                         );
@@ -390,8 +436,8 @@ public class AssociativeConsolidator {
     }
 
     private List<Synapse> buildWovenSynapses(
-            Map<String, Long> edgeCounts,
-            Map<String, Double> boostByEdge,
+            Map<DirectedEdge, Long> edgeCounts,
+            Map<DirectedEdge, Double> boostByEdge,
             String relationKind,
             Map<String, MemoryUnit> unitsById,
             long totalDocs,
@@ -401,30 +447,28 @@ public class AssociativeConsolidator {
             return List.of();
         }
         Set<String> touchedUnitIds = new LinkedHashSet<>();
-        for (String key : edgeCounts.keySet()) {
-            String[] parts = key.split("->", 2);
-            touchedUnitIds.add(parts[0]);
-            touchedUnitIds.add(parts[1]);
+        for (DirectedEdge edge : edgeCounts.keySet()) {
+            touchedUnitIds.add(edge.fromUnitId());
+            touchedUnitIds.add(edge.toUnitId());
         }
-        Map<String, Synapse> existingMap = new HashMap<>();
+        Map<DirectedEdge, Synapse> existingMap = new HashMap<>();
         for (Synapse existing : associativeRepository.findSynapsesBetween(touchedUnitIds, relationKind)) {
-            existingMap.put(existing.fromUnitId() + "->" + existing.toUnitId(), existing);
+            existingMap.put(DirectedEdge.of(existing), existing);
         }
 
         List<Synapse> synapses = new ArrayList<>(edgeCounts.size());
-        for (Map.Entry<String, Long> entry : edgeCounts.entrySet()) {
-            String key = entry.getKey();
-            String[] parts = key.split("->", 2);
-            MemoryUnit from = unitsById.get(parts[0]);
-            MemoryUnit to = unitsById.get(parts[1]);
+        for (Map.Entry<DirectedEdge, Long> entry : edgeCounts.entrySet()) {
+            DirectedEdge edge = entry.getKey();
+            MemoryUnit from = unitsById.get(edge.fromUnitId());
+            MemoryUnit to = unitsById.get(edge.toUnitId());
             if (from == null || to == null) {
                 continue;
             }
-            Synapse prev = existingMap.get(key);
+            Synapse prev = existingMap.get(edge);
             long coCount = prev == null ? entry.getValue() : Math.max(prev.coActivationCount(), entry.getValue());
-            double boost = boostByEdge.getOrDefault(key, 1.0);
-            double weight = clampWeight(
-                    AssociativeMemoryEngine.directedWeight(coCount, from.occurrenceCount(), to.occurrenceCount(), totalDocs) * boost
+            double boost = boostByEdge.getOrDefault(edge, 1.0);
+            double weight = AssociativeScoring.clampWeight(
+                    AssociativeScoring.directedWeight(coCount, from.occurrenceCount(), to.occurrenceCount(), totalDocs) * boost
             );
             synapses.add(new Synapse(from.id(), to.id(), relationKind, weight, coCount, now));
         }
@@ -436,8 +480,8 @@ public class AssociativeConsolidator {
             List<String> targetUnits,
             double forwardBoost,
             double backwardBoost,
-            Map<String, Long> counts,
-            Map<String, Double> boosts
+            Map<DirectedEdge, Long> counts,
+            Map<DirectedEdge, Double> boosts
     ) {
         if (sourceUnits.isEmpty() || targetUnits.isEmpty()) {
             return;
@@ -447,13 +491,13 @@ public class AssociativeConsolidator {
                 if (from.equals(to)) {
                     continue;
                 }
-                String fwdKey = from + "->" + to;
-                counts.merge(fwdKey, 1L, Long::sum);
-                boosts.merge(fwdKey, forwardBoost, Math::max);
+                DirectedEdge fwd = new DirectedEdge(from, to);
+                counts.merge(fwd, 1L, Long::sum);
+                boosts.merge(fwd, forwardBoost, Math::max);
 
-                String bwdKey = to + "->" + from;
-                counts.merge(bwdKey, 1L, Long::sum);
-                boosts.merge(bwdKey, backwardBoost, Math::max);
+                DirectedEdge bwd = new DirectedEdge(to, from);
+                counts.merge(bwd, 1L, Long::sum);
+                boosts.merge(bwd, backwardBoost, Math::max);
             }
         }
     }
@@ -471,7 +515,7 @@ public class AssociativeConsolidator {
                 .map(EngramPosting::unitId)
                 .filter(uid -> {
                     MemoryUnit unit = unitsById.get(uid);
-                    return unit != null && !AssociativeMemoryEngine.isHub(unit, totalDocs);
+                    return unit != null && !AssociativeScoring.isHub(unit, totalDocs);
                 })
                 .distinct()
                 .limit(MAX_BRIDGE_UNITS_PER_EVENT)
@@ -486,10 +530,6 @@ public class AssociativeConsolidator {
             return TEMPORAL_FORWARD_BOOST;
         }
         return 1.0;
-    }
-
-    private static double clampWeight(double raw) {
-        return Math.max(0.02, Math.min(0.99, raw));
     }
 
     private static Instant maxInstant(Instant a, Instant b) {

@@ -14,8 +14,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.function.Consumer;
 
 /**
  * Open-domain sparse encoder for associative memory.
@@ -172,8 +171,8 @@ public class SparseUnitEncoder {
                 matchFactor = 0.85;
             } else {
                 double sim = Math.max(
-                        bigramJaccard(normalizedCue, normLabel),
-                        bigramJaccard(normalizedQuery, normLabel)
+                        TextNormalizer.bigramJaccard(normalizedCue, normLabel),
+                        TextNormalizer.bigramJaccard(normalizedQuery, normLabel)
                 );
                 if (sim >= 0.34) {
                     matchFactor = sim * 0.78;
@@ -226,7 +225,7 @@ public class SparseUnitEncoder {
         });
     }
 
-    private static void scanBracketConcepts(String text, java.util.function.Consumer<String> consumer) {
+    private static void scanBracketConcepts(String text, Consumer<String> consumer) {
         int len = text.length();
         for (int i = 0; i < len - 3; i++) {
             char open = text.charAt(i);
@@ -247,7 +246,7 @@ public class SparseUnitEncoder {
         }
     }
 
-    private static void scanAsciiTokens(String text, java.util.function.Consumer<String> consumer) {
+    private static void scanAsciiTokens(String text, Consumer<String> consumer) {
         int len = text.length();
         int i = 0;
         while (i < len) {
@@ -319,8 +318,8 @@ public class SparseUnitEncoder {
 
     private static boolean isSingleStopChar(char ch) {
         return switch (ch) {
-            case '的', '了', '在', '是', '和', '与', '把', '被', '给', '对', '从', '向',
-                 '将', '于', '也', '都', '就', '还', '又', '很', '太', '会', '要', '去', '来', '到', '着', '过' -> true;
+            case '的', '了', '在', '是', '和', '与', '把', '被', '给',
+                 '也', '都', '就', '还', '又', '很', '太', '着' -> true;
             default -> false;
         };
     }
@@ -447,27 +446,5 @@ public class SparseUnitEncoder {
             value = value.substring(punctuation + 1);
         }
         return value.length() <= 16 ? value : value.substring(0, 16);
-    }
-
-    private static double bigramJaccard(String left, String right) {
-        if (left == null || right == null || left.length() < 2 || right.length() < 2) {
-            return left != null && left.equals(right) ? 1.0 : 0.0;
-        }
-        Set<String> leftPairs = new LinkedHashSet<>();
-        for (int i = 0; i < left.length() - 1; i++) {
-            leftPairs.add(left.substring(i, i + 2));
-        }
-        Set<String> rightPairs = new LinkedHashSet<>();
-        for (int i = 0; i < right.length() - 1; i++) {
-            rightPairs.add(right.substring(i, i + 2));
-        }
-        long intersection = 0;
-        for (String pair : rightPairs) {
-            if (leftPairs.contains(pair)) {
-                intersection++;
-            }
-        }
-        long union = leftPairs.size() + rightPairs.size() - intersection;
-        return union == 0 ? 0.0 : (double) intersection / union;
     }
 }

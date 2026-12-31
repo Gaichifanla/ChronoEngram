@@ -7,11 +7,8 @@ import com.jinjin.memory.domain.MemoryNode;
 import com.jinjin.memory.infrastructure.util.Json;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -38,7 +35,10 @@ public class JsonlMemoryGraphRepository implements MemoryGraphRepository {
 
     @Override
     public void appendNodes(List<MemoryNode> nodes) throws IOException {
-        appendLines(nodesFile, nodes.stream().map(this::toJsonLine).toList());
+        if (nodes == null || nodes.isEmpty()) {
+            return;
+        }
+        JsonlFileStore.appendLines(nodesFile, nodes.stream().map(this::toJsonLine).toList());
     }
 
     @Override
@@ -48,59 +48,26 @@ public class JsonlMemoryGraphRepository implements MemoryGraphRepository {
 
     @Override
     public void appendLinks(List<MemoryLink> links) throws IOException {
-        appendLines(linksFile, links.stream().map(this::toJsonLine).toList());
+        if (links == null || links.isEmpty()) {
+            return;
+        }
+        JsonlFileStore.appendLines(linksFile, links.stream().map(this::toJsonLine).toList());
     }
 
     @Override
     public List<MemoryNode> loadNodes() throws IOException {
-        if (!Files.exists(nodesFile)) {
-            return List.of();
-        }
-        List<MemoryNode> nodes = new ArrayList<>();
-        for (String line : Files.readAllLines(nodesFile, StandardCharsets.UTF_8)) {
-            if (!line.isBlank()) {
-                nodes.add(nodeFromJson(line));
-            }
-        }
-        return nodes;
+        return JsonlFileStore.readLines(nodesFile, this::nodeFromJson);
     }
 
     @Override
     public void clear() throws IOException {
-        Path parent = nodesFile.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
-        Files.writeString(nodesFile, "", StandardCharsets.UTF_8);
-        Files.writeString(linksFile, "", StandardCharsets.UTF_8);
+        JsonlFileStore.clear(nodesFile);
+        JsonlFileStore.clear(linksFile);
     }
 
     @Override
     public List<MemoryLink> loadLinks() throws IOException {
-        if (!Files.exists(linksFile)) {
-            return List.of();
-        }
-        List<MemoryLink> links = new ArrayList<>();
-        for (String line : Files.readAllLines(linksFile, StandardCharsets.UTF_8)) {
-            if (!line.isBlank()) {
-                links.add(linkFromJson(line));
-            }
-        }
-        return links;
-    }
-
-    private void appendLines(Path file, List<String> lines) throws IOException {
-        Path parent = file.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
-        StringBuilder builder = new StringBuilder();
-        for (String line : lines) {
-            builder.append(line).append(System.lineSeparator());
-        }
-        Files.writeString(file, builder.toString(), StandardCharsets.UTF_8,
-                java.nio.file.StandardOpenOption.CREATE,
-                java.nio.file.StandardOpenOption.APPEND);
+        return JsonlFileStore.readLines(linksFile, this::linkFromJson);
     }
 
     private String toJsonLine(MemoryNode node) {

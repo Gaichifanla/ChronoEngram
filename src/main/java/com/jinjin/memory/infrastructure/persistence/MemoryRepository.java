@@ -3,6 +3,8 @@ package com.jinjin.memory.infrastructure.persistence;
 import com.jinjin.memory.domain.MemoryEvent;
 
 import java.io.IOException;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -61,7 +63,7 @@ public interface MemoryRepository {
                 .toList();
     }
 
-    default List<MemoryEvent> findLearnedAfter(java.time.Instant watermark, int limit) throws IOException {
+    default List<MemoryEvent> findLearnedAfter(Instant watermark, int limit) throws IOException {
         int safeLimit = Math.max(1, limit);
         return load().stream()
                 .filter(record -> !record.deleted())
@@ -110,7 +112,7 @@ public interface MemoryRepository {
         }
         List<MemoryEvent> all = load();
         int updatedCount = 0;
-        List<MemoryEvent> rewritten = new java.util.ArrayList<>(all.size());
+        List<MemoryEvent> rewritten = new ArrayList<>(all.size());
         for (MemoryEvent record : all) {
             List<Double> vector = embeddingsById.get(record.id());
             if (vector != null && !vector.isEmpty()) {

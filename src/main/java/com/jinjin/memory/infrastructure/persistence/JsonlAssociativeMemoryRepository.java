@@ -1,19 +1,18 @@
 package com.jinjin.memory.infrastructure.persistence;
 
 import com.jinjin.memory.domain.AssociativeMemoryStats;
+import com.jinjin.memory.domain.CompactionState;
 import com.jinjin.memory.domain.MemoryUnit;
 import com.jinjin.memory.domain.MemoryUnitType;
 import com.jinjin.memory.domain.Synapse;
+import com.jinjin.memory.infrastructure.associative.AssociativeScoring;
 import com.jinjin.memory.infrastructure.util.Json;
 import com.jinjin.memory.infrastructure.util.TextNormalizer;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -122,7 +121,7 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
                 if (cue.contains(normLabel)) {
                     matchedById.put(unit.id(), new ScoredUnit(unit, 1.5 + Math.min(0.5, normLabel.length() * 0.05)));
                 } else {
-                    double sim = bigramJaccard(cue, normLabel);
+                    double sim = TextNormalizer.bigramJaccard(cue, normLabel);
                     if (sim >= 0.30) {
                         matchedById.put(unit.id(), new ScoredUnit(unit, sim));
                     }
@@ -278,19 +277,19 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
             for (MemoryUnit unit : units) {
                 putUnitInMemory(unit);
             }
-            appendLines(unitsFile, units.stream().map(this::toJson).toList());
+            JsonlFileStore.appendLines(unitsFile, units.stream().map(this::toJson).toList());
         }
         if (synapses != null && !synapses.isEmpty()) {
             for (Synapse synapse : synapses) {
                 putSynapseInMemory(synapse);
             }
-            appendLines(synapsesFile, synapses.stream().map(this::toJson).toList());
+            JsonlFileStore.appendLines(synapsesFile, synapses.stream().map(this::toJson).toList());
         }
         if (postings != null && !postings.isEmpty()) {
             for (EngramPosting posting : postings) {
                 putPostingInMemory(posting);
             }
-            appendLines(postingsFile, postings.stream().map(this::toJson).toList());
+            JsonlFileStore.appendLines(postingsFile, postings.stream().map(this::toJson).toList());
         }
     }
 
@@ -301,7 +300,7 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
             return;
         }
         removeEventPostingsInMemory(eventId);
-        appendLines(postingsFile, List.of("{\"deleted\":true,\"eventId\":\"" + Json.escape(eventId) + "\"}"));
+        JsonlFileStore.appendLine(postingsFile, "{\"deleted\":true,\"eventId\":\"" + Json.escape(eventId) + "\"}");
     }
 
     @Override
@@ -321,26 +320,27 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
         if (postings != null) {
             postings.forEach(this::putPostingInMemory);
         }
-        writeLines(unitsFile, unitsById.values().stream().map(this::toJson).toList());
-        writeLines(synapsesFile, synapsesByKey.values().stream().map(this::toJson).toList());
-        List<String> postingLines = new ArrayList<>();
-        for (Map<String, EngramPosting> byEvent : postingsByUnit.values()) {
-            for (EngramPosting posting : byEvent.values()) {
-                postingLines.add(toJson(posting));
-            }
-        }
-        writeLines(postingsFile, postingLines);
+        flushSnapshot();
     }
 
     @Override
     public synchronized void touchActivatedUnits(Collection<String> unitIds, Instant activatedAt) throws IOException {
+        touchActivatedUnitCounts(AssociativeMemoryRepository.countUnitIds(unitIds), activatedAt);
+    }
+
+    @Override
+    public synchronized void touchActivatedUnitCounts(Map<String, Long> unitDeltas, Instant activatedAt) throws IOException {
         ensureLoaded();
-        if (unitIds == null || unitIds.isEmpty()) {
+        if (unitDeltas == null || unitDeltas.isEmpty()) {
             return;
         }
-        List<MemoryUnit> touched = new ArrayList<>();
-        for (String id : unitIds) {
-            MemoryUnit current = unitsById.get(id);
+        List<MemoryUnit> touched = new ArrayList<>(unitDeltas.size());
+        for (Map.Entry<String, Long> entry : unitDeltas.entrySet()) {
+            long delta = entry.getValue() == null ? 0L : entry.getValue();
+            if (delta <= 0L) {
+                continue;
+            }
+            MemoryUnit current = unitsById.get(entry.getKey());
             if (current == null) {
                 continue;
             }
@@ -349,8 +349,8 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
                     current.type(),
                     current.label(),
                     current.occurrenceCount(),
-                    current.activationCount() + 1,
-                    Math.min(0.999, current.stability() + 0.002),
+                    current.activationCount() + delta,
+                    Math.min(0.999, current.stability() + 0.002 * delta),
                     current.createdAt(),
                     activatedAt
             );
@@ -358,24 +358,24 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
             touched.add(updated);
         }
         if (!touched.isEmpty()) {
-            appendLines(unitsFile, touched.stream().map(this::toJson).toList());
+            JsonlFileStore.appendLines(unitsFile, touched.stream().map(this::toJson).toList());
         }
     }
 
     @Override
-    public synchronized com.jinjin.memory.domain.CompactionState loadCompactionState() throws IOException {
+    public synchronized CompactionState loadCompactionState() throws IOException {
         if (!Files.exists(compactionStateFile)) {
-            return com.jinjin.memory.domain.CompactionState.empty();
+            return CompactionState.empty();
         }
         String json = Files.readString(compactionStateFile, StandardCharsets.UTF_8).trim();
         if (json.isBlank()) {
-            return com.jinjin.memory.domain.CompactionState.empty();
+            return CompactionState.empty();
         }
         String watermark = Json.readString(json, "lastProcessedLearnedAt");
         String lastCompacted = Json.readString(json, "lastCompactedAt");
         String lastMajor = Json.readString(json, "lastMajorAt");
         long runs = Json.readLong(json, "runsCount", 0L);
-        return new com.jinjin.memory.domain.CompactionState(
+        return new CompactionState(
                 watermark.isBlank() ? null : Instant.parse(watermark),
                 lastCompacted.isBlank() ? null : Instant.parse(lastCompacted),
                 lastMajor.isBlank() ? null : Instant.parse(lastMajor),
@@ -384,16 +384,14 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
     }
 
     @Override
-    public synchronized void saveCompactionState(com.jinjin.memory.domain.CompactionState state) throws IOException {
-        ensureParent(compactionStateFile);
+    public synchronized void saveCompactionState(CompactionState state) throws IOException {
         String json = "{"
                 + "\"lastProcessedLearnedAt\":\"" + (state.lastProcessedLearnedAt() == null ? "" : state.lastProcessedLearnedAt()) + "\","
                 + "\"lastCompactedAt\":\"" + (state.lastCompactedAt() == null ? Instant.now() : state.lastCompactedAt()) + "\","
                 + "\"lastMajorAt\":\"" + (state.lastMajorAt() == null ? "" : state.lastMajorAt()) + "\","
                 + "\"runsCount\":" + state.runsCount()
                 + "}";
-        Files.writeString(compactionStateFile, json + System.lineSeparator(), StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        JsonlFileStore.writeLines(compactionStateFile, List.of(json));
     }
 
     @Override
@@ -465,8 +463,7 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
         Set<String> hubs = hubUnitIds == null ? Set.of() : hubUnitIds;
         int before = synapsesByKey.size();
 
-        List<Synapse> kept = new ArrayList<>();
-        Map<String, List<Synapse>> grouped = new HashMap<>();
+        List<Synapse> filtered = new ArrayList<>(synapsesByKey.size());
         for (Synapse synapse : synapsesByKey.values()) {
             if (hubs.contains(synapse.fromUnitId()) || hubs.contains(synapse.toUnitId())) {
                 continue;
@@ -474,17 +471,9 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
             if (minWeight > 0.0 && synapse.weight() < minWeight) {
                 continue;
             }
-            grouped.computeIfAbsent(synapse.fromUnitId() + "|" + synapse.relationKind(), ignored -> new ArrayList<>())
-                    .add(synapse);
+            filtered.add(synapse);
         }
-        for (List<Synapse> edges : grouped.values()) {
-            edges.sort(Comparator.comparingDouble(Synapse::weight).reversed()
-                    .thenComparing(Comparator.comparingLong(Synapse::coActivationCount).reversed()));
-            int cap = maxOutgoingPerUnit > 0 ? Math.min(edges.size(), maxOutgoingPerUnit) : edges.size();
-            for (int i = 0; i < cap; i++) {
-                kept.add(edges.get(i));
-            }
-        }
+        List<Synapse> kept = AssociativeScoring.capOutgoingSynapses(filtered, maxOutgoingPerUnit);
 
         synapsesByKey.clear();
         outgoingByFrom.clear();
@@ -498,16 +487,20 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
     @Override
     public synchronized boolean compactStorage() throws IOException {
         ensureLoaded();
-        writeLines(unitsFile, unitsById.values().stream().map(this::toJson).toList());
-        writeLines(synapsesFile, synapsesByKey.values().stream().map(this::toJson).toList());
+        flushSnapshot();
+        return true;
+    }
+
+    private void flushSnapshot() throws IOException {
+        JsonlFileStore.writeLines(unitsFile, unitsById.values().stream().map(this::toJson).toList());
+        JsonlFileStore.writeLines(synapsesFile, synapsesByKey.values().stream().map(this::toJson).toList());
         List<String> postingLines = new ArrayList<>();
         for (Map<String, EngramPosting> byEvent : postingsByUnit.values()) {
             for (EngramPosting posting : byEvent.values()) {
                 postingLines.add(toJson(posting));
             }
         }
-        writeLines(postingsFile, postingLines);
-        return true;
+        JsonlFileStore.writeLines(postingsFile, postingLines);
     }
 
     private void ensureLoaded() throws IOException {
@@ -515,23 +508,19 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
             return;
         }
         clearInMemory();
-        for (String line : readRawLines(unitsFile)) {
-            putUnitInMemory(unitFromJson(line));
-        }
-        for (String line : readRawLines(synapsesFile)) {
-            putSynapseInMemory(synapseFromJson(line));
-        }
+        JsonlFileStore.forEachLine(unitsFile, line -> putUnitInMemory(unitFromJson(line)));
+        JsonlFileStore.forEachLine(synapsesFile, line -> putSynapseInMemory(synapseFromJson(line)));
         if (Files.exists(postingsFile)) {
-            for (String line : readRawLines(postingsFile)) {
+            JsonlFileStore.forEachLine(postingsFile, line -> {
                 if (Json.readBoolean(line, "deleted")) {
                     removeEventPostingsInMemory(Json.readString(line, "eventId"));
                 } else {
                     putPostingInMemory(postingFromJson(line));
                 }
-            }
+            });
         } else if (Files.exists(legacyEngramsFile)) {
             // Backward compatibility with legacy engrams.jsonl
-            for (String line : readRawLines(legacyEngramsFile)) {
+            JsonlFileStore.forEachLine(legacyEngramsFile, line -> {
                 String eventId = Json.readString(line, "traceId");
                 List<String> ids = Json.readArray(line, "unitIds");
                 List<Double> strengths = Json.readNumberArray(line, "strengths");
@@ -545,7 +534,7 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
                     double s = i < strengths.size() ? strengths.get(i) : 1.0;
                     putPostingInMemory(new EngramPosting(ids.get(i), eventId, s, norm));
                 }
-            }
+            });
         }
         loaded = true;
     }
@@ -595,84 +584,6 @@ public class JsonlAssociativeMemoryRepository implements AssociativeMemoryReposi
 
     private static String synapseKey(String from, String to, String relationKind) {
         return from + "->" + to + "|" + relationKind;
-    }
-
-    private static double bigramJaccard(String left, String right) {
-        if (left.length() < 2 || right.length() < 2) {
-            return left.equals(right) ? 1.0 : 0.0;
-        }
-        Set<String> leftSet = new HashSet<>();
-        for (int i = 0; i < left.length() - 1; i++) {
-            leftSet.add(left.substring(i, i + 2));
-        }
-        Set<String> rightSet = new HashSet<>();
-        for (int i = 0; i < right.length() - 1; i++) {
-            rightSet.add(right.substring(i, i + 2));
-        }
-        long inter = 0;
-        for (String gram : rightSet) {
-            if (leftSet.contains(gram)) {
-                inter++;
-            }
-        }
-        long union = leftSet.size() + rightSet.size() - inter;
-        return union == 0 ? 0.0 : (double) inter / union;
-    }
-
-    private List<String> readRawLines(Path file) throws IOException {
-        if (!Files.exists(file)) {
-            return List.of();
-        }
-        List<String> lines = new ArrayList<>();
-        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (!line.isBlank()) {
-                    lines.add(line);
-                }
-            }
-        }
-        return lines;
-    }
-
-    private void appendLines(Path file, List<String> lines) throws IOException {
-        if (lines.isEmpty()) {
-            return;
-        }
-        ensureParent(file);
-        try (BufferedWriter writer = Files.newBufferedWriter(
-                file,
-                StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.APPEND
-        )) {
-            for (String line : lines) {
-                writer.write(line);
-                writer.newLine();
-            }
-        }
-    }
-
-    private void writeLines(Path file, List<String> lines) throws IOException {
-        ensureParent(file);
-        try (BufferedWriter writer = Files.newBufferedWriter(
-                file,
-                StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING
-        )) {
-            for (String line : lines) {
-                writer.write(line);
-                writer.newLine();
-            }
-        }
-    }
-
-    private void ensureParent(Path file) throws IOException {
-        Path parent = file.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
     }
 
     private String toJson(MemoryUnit unit) {

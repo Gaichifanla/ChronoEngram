@@ -1,9 +1,11 @@
 package com.jinjin.memory.infrastructure.persistence.postgres;
 
 import com.jinjin.memory.domain.AssociativeMemoryStats;
+import com.jinjin.memory.domain.CompactionState;
 import com.jinjin.memory.domain.MemoryUnit;
 import com.jinjin.memory.domain.MemoryUnitType;
 import com.jinjin.memory.domain.Synapse;
+import com.jinjin.memory.infrastructure.associative.AssociativeScoring;
 import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository;
 import com.jinjin.memory.infrastructure.util.TextNormalizer;
 
@@ -33,7 +35,6 @@ import java.util.concurrent.ConcurrentHashMap;
  * and multi-hop spreading recall scale without full-table scans.
  */
 public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRepository {
-    private static final int BATCH_SIZE = 500;
     private static final long COUNT_CACHE_TTL_MS = 5_000L;
     private static final int MAX_UNIT_CACHE_SIZE = 8_192;
 
@@ -374,7 +375,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 while (rs.next()) {
                     String eventId = rs.getString("event_id");
                     double score = rs.getDouble("assoc_score");
-                    List<String> matched = readStringArray(rs.getArray("matched_units"));
+                    List<String> matched = PostgresJdbc.fromStringArray(rs.getArray("matched_units"));
                     results.add(new ScoredEventId(eventId, score, matched));
                 }
             }
@@ -385,64 +386,21 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
     }
 
     @Override
-    public Optional<List<ScoredEventId>> spreadAndScoreBySeeds(
-            Map<String, Double> seedActivations,
-            long totalDocs,
-            int maxHops,
-            Set<String> relationKinds,
-            double minSynapseWeight,
-            int limitPerUnit,
-            int activeUnitLimit,
-            double selfDecay,
-            double spreadFactor,
-            double minPropagation,
-            int postingCapPerUnit,
-            int resultLimit
-    ) throws IOException {
-        if (seedActivations == null || seedActivations.isEmpty() || resultLimit <= 0) {
+    public Optional<List<ScoredEventId>> spreadAndScoreBySeeds(SpreadQuery query) throws IOException {
+        if (query == null || !query.hasSeeds() || query.resultLimit() <= 0) {
             return Optional.of(List.of());
         }
-        boolean filterRelations = relationKinds != null && !relationKinds.isEmpty();
-        String sql = buildRecursiveSpreadSql(filterRelations);
-
-        List<String> seedIds = new ArrayList<>(seedActivations.size());
-        Double[] seedActs = new Double[seedActivations.size()];
-        int idx = 0;
-        for (Map.Entry<String, Double> entry : seedActivations.entrySet()) {
-            seedIds.add(entry.getKey());
-            seedActs[idx++] = entry.getValue();
-        }
-
-        long effectiveTotal = Math.max(1L, totalDocs);
-        double nDocs = Math.max(2L, effectiveTotal);
+        String sql = buildRecursiveSpreadSql(query.hasRelationFilter());
 
         try (Connection connection = dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement(sql)) {
-            int p = 1;
-            ps.setString(p++, namespace);
-            ps.setLong(p++, effectiveTotal);
-            ps.setDouble(p++, nDocs);
-            ps.setDouble(p++, spreadFactor);
-            ps.setDouble(p++, selfDecay);
-            ps.setInt(p++, Math.max(0, maxHops));
-            ps.setDouble(p++, minSynapseWeight);
-            ps.setDouble(p++, minPropagation);
-            ps.setArray(p++, connection.createArrayOf("varchar", seedIds.toArray(String[]::new)));
-            ps.setArray(p++, connection.createArrayOf("float8", seedActs));
-            if (filterRelations) {
-                ps.setArray(p++, connection.createArrayOf("varchar", relationKinds.toArray(String[]::new)));
-            }
-            ps.setInt(p++, Math.max(1, limitPerUnit));
-            ps.setInt(p++, Math.max(1, activeUnitLimit));
-            ps.setInt(p++, Math.max(50, postingCapPerUnit));
-            ps.setInt(p, Math.max(1, resultLimit));
-
+            bindRecursiveSpreadParams(connection, ps, query);
             List<ScoredEventId> results = new ArrayList<>();
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     String eventId = rs.getString("event_id");
                     double score = rs.getDouble("assoc_score");
-                    List<String> matched = readStringArray(rs.getArray("matched_units"));
+                    List<String> matched = PostgresJdbc.fromStringArray(rs.getArray("matched_units"));
                     results.add(new ScoredEventId(eventId, score, matched));
                 }
             }
@@ -452,6 +410,56 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
         }
     }
 
+    private void bindRecursiveSpreadParams(
+            Connection connection,
+            PreparedStatement ps,
+            SpreadQuery query
+    ) throws SQLException {
+        Map<String, Double> seedActivations = query.seedActivations();
+        List<String> seedIds = new ArrayList<>(seedActivations.size());
+        Double[] seedActs = new Double[seedActivations.size()];
+        int idx = 0;
+        for (Map.Entry<String, Double> entry : seedActivations.entrySet()) {
+            seedIds.add(entry.getKey());
+            seedActs[idx++] = entry.getValue();
+        }
+        long effectiveTotal = Math.max(1L, query.totalDocs());
+        double nDocs = Math.max(2L, effectiveTotal);
+
+        int p = 1;
+        ps.setString(p++, namespace);
+        ps.setLong(p++, effectiveTotal);
+        ps.setDouble(p++, nDocs);
+        ps.setDouble(p++, query.spreadFactor());
+        ps.setDouble(p++, query.selfDecay());
+        ps.setInt(p++, Math.max(0, query.maxHops()));
+        ps.setDouble(p++, query.minSynapseWeight());
+        ps.setDouble(p++, query.minPropagation());
+        ps.setArray(p++, PostgresJdbc.toVarcharArray(connection, seedIds));
+        ps.setArray(p++, connection.createArrayOf("float8", seedActs));
+        if (query.hasRelationFilter()) {
+            ps.setArray(p++, PostgresJdbc.toVarcharArray(connection, query.relationKinds()));
+        }
+        ps.setInt(p++, Math.max(1, query.limitPerUnit()));
+        ps.setInt(p++, Math.max(1, query.activeUnitLimit()));
+        ps.setInt(p++, Math.max(50, query.postingCapPerUnit()));
+        ps.setInt(p, Math.max(1, query.resultLimit()));
+    }
+
+    private static String sqlIdfExpr(String docFreqCol, String totalDocsExpr, String nDocsExpr) {
+        return "GREATEST(0.15::double precision, LEAST(1.0::double precision, "
+                + "LN(1.0::double precision + (" + nDocsExpr + " + 1.0) / (GREATEST(1::bigint, LEAST("
+                + docFreqCol + ", " + totalDocsExpr + "))::double precision + 1.0)) "
+                + "/ LN(1.0::double precision + (" + nDocsExpr + " + 2.0) / 2.0)))";
+    }
+
+    private static String sqlHubFrequencyExpr(String docFreqCol, String totalDocsExpr) {
+        return "(" + totalDocsExpr + " >= " + AssociativeScoring.HUB_MIN_CORPUS_DOCS
+                + " AND " + docFreqCol + " >= " + AssociativeScoring.HUB_MIN_DOC_FREQ
+                + " AND (" + docFreqCol + "::double precision / GREATEST(1::bigint, "
+                + totalDocsExpr + ")::double precision) > " + AssociativeScoring.HUB_MAX_CORPUS_RATIO + ")";
+    }
+
     /**
      * Builds the single-round-trip PostgreSQL 16 WITH RECURSIVE + bounded LATERAL spreading and inverted posting SQL.
      * Both synapse traversal and inverted posting reads are strictly capped per unit so query latency stays
@@ -459,9 +467,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
      */
     static String buildRecursiveSpreadSql(boolean filterRelations) {
         String relationPredicate = filterRelations ? " AND s.relation_kind = ANY(?)" : "";
-        String idfExpr = "GREATEST(0.15::double precision, LEAST(1.0::double precision, "
-                + "LN(1.0::double precision + (p.n_docs + 1.0) / (GREATEST(1::bigint, LEAST(u.doc_freq, p.total_docs))::double precision + 1.0)) "
-                + "/ LN(1.0::double precision + (p.n_docs + 2.0) / 2.0)))";
+        String idfExpr = sqlIdfExpr("u.doc_freq", "p.total_docs", "p.n_docs");
         String typeCondExpr = "(CASE u.unit_type "
                 + "WHEN 'ENTITY' THEN 1.0::double precision "
                 + "WHEN 'CONCEPT' THEN 0.95::double precision "
@@ -499,7 +505,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 + "   AND src_u.namespace = p.ns "
                 + "   AND src_u.id = sp.unit_id "
                 + "   AND src_u.unit_type <> 'SCHEMA' "
-                + "   AND NOT (p.total_docs >= 30 AND src_u.doc_freq >= 20 AND (src_u.doc_freq::double precision / GREATEST(1::bigint, p.total_docs)::double precision) > 0.12) "
+                + "   AND NOT " + sqlHubFrequencyExpr("src_u.doc_freq", "p.total_docs") + " "
                 + "  CROSS JOIN LATERAL ("
                 + "    SELECT s.to_unit_id, s.weight "
                 + "    FROM assoc_synapses s "
@@ -511,7 +517,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 + "  JOIN assoc_units u ON u.namespace = p.ns AND u.id = e.to_unit_id "
                 + "  WHERE e.to_unit_id <> sp.prev_unit_id "
                 + "    AND u.unit_type <> 'SCHEMA' "
-                + "    AND NOT (p.total_docs >= 30 AND u.doc_freq >= 20 AND (u.doc_freq::double precision / GREATEST(1::bigint, p.total_docs)::double precision) > 0.12) "
+                + "    AND NOT " + sqlHubFrequencyExpr("u.doc_freq", "p.total_docs") + " "
                 + "    AND " + stepActExpr + " >= p.min_prop"
                 + "), "
                 + "activated AS ("
@@ -550,32 +556,20 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             List<Synapse> synapses,
             List<EngramPosting> postings
     ) throws IOException {
-        try (Connection connection = dataSource.getConnection()) {
-            boolean previousAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                upsertUnits(connection, units);
-                upsertSynapses(connection, synapses);
-                upsertPostings(connection, postings);
-                if (postings != null && !postings.isEmpty()) {
-                    long distinctEvents = postings.stream().map(EngramPosting::eventId).distinct().count();
-                    adjustEngramCount(connection, distinctEvents);
-                }
-                connection.commit();
-                if (units != null) {
-                    units.forEach(this::cacheUnit);
-                }
-                if (postings != null && !postings.isEmpty()) {
-                    invalidateCountCache();
-                }
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(previousAutoCommit);
+        PostgresJdbc.inTransactionVoid(dataSource, "增量写入 PostgreSQL 稀疏联想索引失败", connection -> {
+            upsertUnits(connection, units);
+            upsertSynapses(connection, synapses);
+            upsertPostings(connection, postings);
+            if (postings != null && !postings.isEmpty()) {
+                long distinctEvents = postings.stream().map(EngramPosting::eventId).distinct().count();
+                adjustEngramCount(connection, distinctEvents);
             }
-        } catch (SQLException e) {
-            throw new IOException("增量写入 PostgreSQL 稀疏联想索引失败: " + e.getMessage(), e);
+        });
+        if (units != null) {
+            units.forEach(this::cacheUnit);
+        }
+        if (postings != null && !postings.isEmpty()) {
+            invalidateCountCache();
         }
     }
 
@@ -604,68 +598,103 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             List<Synapse> synapses,
             List<EngramPosting> postings
     ) throws IOException {
-        try (Connection connection = dataSource.getConnection()) {
-            boolean previousAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                try (PreparedStatement delPostings = connection.prepareStatement(
-                        "DELETE FROM assoc_engram_postings WHERE namespace = ?");
-                     PreparedStatement delSynapses = connection.prepareStatement(
-                             "DELETE FROM assoc_synapses WHERE namespace = ?");
-                     PreparedStatement delUnits = connection.prepareStatement(
-                             "DELETE FROM assoc_units WHERE namespace = ?")) {
-                    delPostings.setString(1, namespace);
-                    delPostings.executeUpdate();
-                    delSynapses.setString(1, namespace);
-                    delSynapses.executeUpdate();
-                    delUnits.setString(1, namespace);
-                    delUnits.executeUpdate();
-                }
-                upsertUnits(connection, units);
-                upsertSynapses(connection, synapses);
-                upsertPostings(connection, postings);
-                long distinctEvents = postings == null ? 0L : postings.stream().map(EngramPosting::eventId).distinct().count();
-                setEngramCount(connection, distinctEvents);
-                connection.commit();
-                unitByIdCache.clear();
-                if (units != null) {
-                    units.forEach(this::cacheUnit);
-                }
-                invalidateCountCache();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(previousAutoCommit);
+        PostgresJdbc.inTransactionVoid(dataSource, "重建 PostgreSQL 稀疏联想索引失败", connection -> {
+            try (PreparedStatement delPostings = connection.prepareStatement(
+                    "DELETE FROM assoc_engram_postings WHERE namespace = ?");
+                 PreparedStatement delSynapses = connection.prepareStatement(
+                         "DELETE FROM assoc_synapses WHERE namespace = ?");
+                 PreparedStatement delUnits = connection.prepareStatement(
+                         "DELETE FROM assoc_units WHERE namespace = ?")) {
+                delPostings.setString(1, namespace);
+                delPostings.executeUpdate();
+                delSynapses.setString(1, namespace);
+                delSynapses.executeUpdate();
+                delUnits.setString(1, namespace);
+                delUnits.executeUpdate();
             }
-        } catch (SQLException e) {
-            throw new IOException("重建 PostgreSQL 稀疏联想索引失败: " + e.getMessage(), e);
+            upsertUnits(connection, units);
+            upsertSynapses(connection, synapses);
+            upsertPostings(connection, postings);
+            long distinctEvents = postings == null ? 0L : postings.stream().map(EngramPosting::eventId).distinct().count();
+            setEngramCount(connection, distinctEvents);
+        });
+        unitByIdCache.clear();
+        if (units != null) {
+            units.forEach(this::cacheUnit);
         }
+        invalidateCountCache();
     }
 
     @Override
     public void touchActivatedUnits(Collection<String> unitIds, Instant activatedAt) throws IOException {
-        if (unitIds == null || unitIds.isEmpty()) {
+        touchActivatedUnitCounts(AssociativeMemoryRepository.countUnitIds(unitIds), activatedAt);
+    }
+
+    @Override
+    public void touchActivatedUnitCounts(Map<String, Long> unitDeltas, Instant activatedAt) throws IOException {
+        if (unitDeltas == null || unitDeltas.isEmpty()) {
             return;
         }
-        String sql = "UPDATE assoc_units "
-                + "SET activation_count = activation_count + 1, "
-                + "    stability = LEAST(0.999, stability + 0.002), "
+        // Sort by unit_id to guarantee deterministic lock acquisition order across concurrent flushers (deadlock-free)
+        List<Map.Entry<String, Long>> sorted = unitDeltas.entrySet().stream()
+                .filter(e -> e.getKey() != null && e.getValue() != null && e.getValue() > 0L)
+                .sorted(Map.Entry.comparingByKey())
+                .toList();
+        if (sorted.isEmpty()) {
+            return;
+        }
+        String[] ids = new String[sorted.size()];
+        Long[] deltas = new Long[sorted.size()];
+        for (int i = 0; i < sorted.size(); i++) {
+            ids[i] = sorted.get(i).getKey();
+            deltas[i] = sorted.get(i).getValue();
+        }
+        String sql = "UPDATE assoc_units u "
+                + "SET activation_count = u.activation_count + d.delta, "
+                + "    stability = LEAST(0.999, u.stability + 0.002 * d.delta), "
                 + "    last_activated_at = ? "
-                + "WHERE namespace = ? AND id = ANY(?)";
+                + "FROM ("
+                + "  SELECT unit_id, delta FROM unnest(?::varchar[], ?::bigint[]) AS t(unit_id, delta) ORDER BY unit_id"
+                + ") d "
+                + "WHERE u.namespace = ? AND u.id = d.unit_id";
         try (Connection connection = dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setTimestamp(1, Timestamp.from(activatedAt));
-            ps.setString(2, namespace);
-            ps.setArray(3, connection.createArrayOf("varchar", unitIds.toArray(String[]::new)));
+            ps.setArray(2, connection.createArrayOf("varchar", ids));
+            ps.setArray(3, connection.createArrayOf("int8", deltas));
+            ps.setString(4, namespace);
             ps.executeUpdate();
         } catch (SQLException e) {
-            throw new IOException("更新 assoc_units 激活计数失败: " + e.getMessage(), e);
+            throw new IOException("批量更新 assoc_units 激活计数失败: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Runs EXPLAIN (ANALYZE, BUFFERS) on the single-round-trip recursive CTE query for real PG 16 plan verification.
+     */
+    public List<String> explainRecursiveSpread(SpreadQuery query) throws IOException {
+        if (query == null || !query.hasSeeds()) {
+            return List.of("(no seeds resolved for EXPLAIN)");
+        }
+        String explainSql = "EXPLAIN (ANALYZE, BUFFERS) " + buildRecursiveSpreadSql(query.hasRelationFilter());
+
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(explainSql)) {
+            bindRecursiveSpreadParams(connection, ps, query);
+            List<String> lines = new ArrayList<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    lines.add(rs.getString(1));
+                }
+            }
+            return lines;
+        } catch (SQLException e) {
+            throw new IOException("执行 PostgreSQL EXPLAIN ANALYZE 失败: " + e.getMessage(), e);
         }
     }
 
     @Override
-    public com.jinjin.memory.domain.CompactionState loadCompactionState() throws IOException {
+    public CompactionState loadCompactionState() throws IOException {
         String sql = "SELECT last_processed_learned_at, last_compacted_at, last_major_at, runs_count "
                 + "FROM assoc_compaction_state WHERE namespace = ?";
         try (Connection connection = dataSource.getConnection();
@@ -673,12 +702,12 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             ps.setString(1, namespace);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
-                    return com.jinjin.memory.domain.CompactionState.empty();
+                    return CompactionState.empty();
                 }
                 Timestamp watermark = rs.getTimestamp("last_processed_learned_at");
                 Timestamp lastCompacted = rs.getTimestamp("last_compacted_at");
                 Timestamp lastMajor = rs.getTimestamp("last_major_at");
-                return new com.jinjin.memory.domain.CompactionState(
+                return new CompactionState(
                         watermark == null ? null : watermark.toInstant(),
                         lastCompacted == null ? null : lastCompacted.toInstant(),
                         lastMajor == null ? null : lastMajor.toInstant(),
@@ -691,7 +720,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
     }
 
     @Override
-    public void saveCompactionState(com.jinjin.memory.domain.CompactionState state) throws IOException {
+    public void saveCompactionState(CompactionState state) throws IOException {
         String sql = "INSERT INTO assoc_compaction_state "
                 + "(namespace, last_processed_learned_at, last_compacted_at, last_major_at, runs_count) "
                 + "VALUES (?, ?, ?, ?, ?) "
@@ -751,7 +780,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
         try (Connection connection = dataSource.getConnection();
              PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, namespace);
-            ps.setArray(2, connection.createArrayOf("varchar", eventIds.toArray(String[]::new)));
+            ps.setArray(2, PostgresJdbc.toVarcharArray(connection, eventIds));
             Map<String, List<EngramPosting>> byEvent = new LinkedHashMap<>();
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -791,6 +820,38 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
     }
 
     @Override
+    public boolean supportsInPlaceMajorCompaction() {
+        return true;
+    }
+
+    @Override
+    public Set<String> findHubUnitIds(long totalDocs) throws IOException {
+        long effectiveTotal = Math.max(1L, totalDocs);
+        String sql = buildFindHubUnitIdsSql();
+        Set<String> hubs = new LinkedHashSet<>();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setLong(2, effectiveTotal);
+            ps.setLong(3, effectiveTotal);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    hubs.add(rs.getString("id"));
+                }
+            }
+            return hubs;
+        } catch (SQLException e) {
+            throw new IOException("PostgreSQL SQL 筛选 Hub 单元失败: " + e.getMessage(), e);
+        }
+    }
+
+    static String buildFindHubUnitIdsSql() {
+        return "SELECT id FROM assoc_units "
+                + "WHERE namespace = ? "
+                + "  AND (unit_type = 'SCHEMA' OR " + sqlHubFrequencyExpr("doc_freq", "?::bigint") + ")";
+    }
+
+    @Override
     public Optional<Integer> recalibrateWeightsInPlace(
             long totalDocs,
             Set<String> hubUnitIds,
@@ -808,7 +869,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             ps.setDouble(p++, minPruneWeight);
             ps.setString(p++, namespace);
             if (hasHubs) {
-                Array hubs = connection.createArrayOf("varchar", hubUnitIds.toArray(String[]::new));
+                Array hubs = PostgresJdbc.toVarcharArray(connection, hubUnitIds);
                 ps.setArray(p++, hubs);
                 ps.setArray(p, hubs);
             }
@@ -822,9 +883,7 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
      * Set-based PostgreSQL 16 global directed PMI * IDF synapse recalibration (zero JVM heap usage at 10M+ scale).
      */
     static String buildRecalibrateWeightsSql(boolean hasHubs) {
-        String idfB = "GREATEST(0.15::double precision, LEAST(1.0::double precision, "
-                + "LN(1.0::double precision + (p.n_docs + 1.0) / (GREATEST(1::bigint, LEAST(tu.doc_freq, p.total_docs))::double precision + 1.0)) "
-                + "/ LN(1.0::double precision + (p.n_docs + 2.0) / 2.0)))";
+        String idfB = sqlIdfExpr("tu.doc_freq", "p.total_docs", "p.n_docs");
         String boostExpr = "CASE s.relation_kind "
                 + "WHEN 'CORRECTION' THEN 1.15::double precision "
                 + "WHEN 'TEMPORAL' THEN 0.85::double precision "
@@ -851,58 +910,46 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
 
     @Override
     public int pruneHubAndWeakSynapses(Set<String> hubUnitIds, double minWeight, int maxOutgoingPerUnit) throws IOException {
-        int removed = 0;
-        try (Connection connection = dataSource.getConnection()) {
-            boolean previousAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                if (hubUnitIds != null && !hubUnitIds.isEmpty()) {
-                    String hubSql = "DELETE FROM assoc_synapses "
-                            + "WHERE namespace = ? AND (from_unit_id = ANY(?) OR to_unit_id = ANY(?))";
-                    try (PreparedStatement ps = connection.prepareStatement(hubSql)) {
-                        Array hubs = connection.createArrayOf("varchar", hubUnitIds.toArray(String[]::new));
-                        ps.setString(1, namespace);
-                        ps.setArray(2, hubs);
-                        ps.setArray(3, hubs);
-                        removed += ps.executeUpdate();
-                    }
+        return PostgresJdbc.inTransaction(dataSource, "修剪 Hub/弱突触失败", connection -> {
+            int removed = 0;
+            if (hubUnitIds != null && !hubUnitIds.isEmpty()) {
+                String hubSql = "DELETE FROM assoc_synapses "
+                        + "WHERE namespace = ? AND (from_unit_id = ANY(?) OR to_unit_id = ANY(?))";
+                try (PreparedStatement ps = connection.prepareStatement(hubSql)) {
+                    Array hubs = PostgresJdbc.toVarcharArray(connection, hubUnitIds);
+                    ps.setString(1, namespace);
+                    ps.setArray(2, hubs);
+                    ps.setArray(3, hubs);
+                    removed += ps.executeUpdate();
                 }
-                if (minWeight > 0.0) {
-                    String weakSql = "DELETE FROM assoc_synapses WHERE namespace = ? AND weight < ?";
-                    try (PreparedStatement ps = connection.prepareStatement(weakSql)) {
-                        ps.setString(1, namespace);
-                        ps.setDouble(2, minWeight);
-                        removed += ps.executeUpdate();
-                    }
-                }
-                if (maxOutgoingPerUnit > 0) {
-                    String capSql = "WITH ranked AS ("
-                            + "  SELECT from_unit_id, to_unit_id, relation_kind, "
-                            + "         ROW_NUMBER() OVER (PARTITION BY from_unit_id, relation_kind ORDER BY weight DESC, co_count DESC) AS rn "
-                            + "  FROM assoc_synapses WHERE namespace = ?"
-                            + ") "
-                            + "DELETE FROM assoc_synapses s USING ranked r "
-                            + "WHERE s.namespace = ? AND s.from_unit_id = r.from_unit_id "
-                            + "  AND s.to_unit_id = r.to_unit_id AND s.relation_kind = r.relation_kind "
-                            + "  AND r.rn > ?";
-                    try (PreparedStatement ps = connection.prepareStatement(capSql)) {
-                        ps.setString(1, namespace);
-                        ps.setString(2, namespace);
-                        ps.setInt(3, maxOutgoingPerUnit);
-                        removed += ps.executeUpdate();
-                    }
-                }
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(previousAutoCommit);
             }
-        } catch (SQLException e) {
-            throw new IOException("修剪 Hub/弱突触失败: " + e.getMessage(), e);
-        }
-        return removed;
+            if (minWeight > 0.0) {
+                String weakSql = "DELETE FROM assoc_synapses WHERE namespace = ? AND weight < ?";
+                try (PreparedStatement ps = connection.prepareStatement(weakSql)) {
+                    ps.setString(1, namespace);
+                    ps.setDouble(2, minWeight);
+                    removed += ps.executeUpdate();
+                }
+            }
+            if (maxOutgoingPerUnit > 0) {
+                String capSql = "WITH ranked AS ("
+                        + "  SELECT from_unit_id, to_unit_id, relation_kind, "
+                        + "         ROW_NUMBER() OVER (PARTITION BY from_unit_id, relation_kind ORDER BY weight DESC, co_count DESC) AS rn "
+                        + "  FROM assoc_synapses WHERE namespace = ?"
+                        + ") "
+                        + "DELETE FROM assoc_synapses s USING ranked r "
+                        + "WHERE s.namespace = ? AND s.from_unit_id = r.from_unit_id "
+                        + "  AND s.to_unit_id = r.to_unit_id AND s.relation_kind = r.relation_kind "
+                        + "  AND r.rn > ?";
+                try (PreparedStatement ps = connection.prepareStatement(capSql)) {
+                    ps.setString(1, namespace);
+                    ps.setString(2, namespace);
+                    ps.setInt(3, maxOutgoingPerUnit);
+                    removed += ps.executeUpdate();
+                }
+            }
+            return removed;
+        });
     }
 
     @Override
@@ -935,9 +982,6 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
     }
 
     private void upsertUnits(Connection connection, List<MemoryUnit> units) throws SQLException {
-        if (units == null || units.isEmpty()) {
-            return;
-        }
         String sql = "INSERT INTO assoc_units "
                 + "(id, namespace, unit_type, label, normalized_label, doc_freq, activation_count, stability, created_at, last_activated_at) "
                 + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
@@ -947,32 +991,21 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 + "  activation_count = GREATEST(assoc_units.activation_count, EXCLUDED.activation_count), "
                 + "  stability = EXCLUDED.stability, "
                 + "  last_activated_at = EXCLUDED.last_activated_at";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            int count = 0;
-            for (MemoryUnit unit : units) {
-                ps.setString(1, unit.id());
-                ps.setString(2, namespace);
-                ps.setString(3, unit.type().name());
-                ps.setString(4, unit.label());
-                ps.setString(5, TextNormalizer.normalize(unit.label()));
-                ps.setLong(6, unit.occurrenceCount());
-                ps.setLong(7, unit.activationCount());
-                ps.setDouble(8, unit.stability());
-                ps.setTimestamp(9, Timestamp.from(unit.createdAt()));
-                ps.setTimestamp(10, Timestamp.from(unit.lastActivatedAt()));
-                ps.addBatch();
-                if (++count % BATCH_SIZE == 0) {
-                    ps.executeBatch();
-                }
-            }
-            ps.executeBatch();
-        }
+        PostgresJdbc.executeBatch(connection, sql, units, (conn, ps, unit) -> {
+            ps.setString(1, unit.id());
+            ps.setString(2, namespace);
+            ps.setString(3, unit.type().name());
+            ps.setString(4, unit.label());
+            ps.setString(5, TextNormalizer.normalize(unit.label()));
+            ps.setLong(6, unit.occurrenceCount());
+            ps.setLong(7, unit.activationCount());
+            ps.setDouble(8, unit.stability());
+            ps.setTimestamp(9, Timestamp.from(unit.createdAt()));
+            ps.setTimestamp(10, Timestamp.from(unit.lastActivatedAt()));
+        });
     }
 
     private void upsertSynapses(Connection connection, List<Synapse> synapses) throws SQLException {
-        if (synapses == null || synapses.isEmpty()) {
-            return;
-        }
         String sql = "INSERT INTO assoc_synapses "
                 + "(namespace, from_unit_id, to_unit_id, relation_kind, co_count, weight, last_strengthened_at) "
                 + "VALUES (?, ?, ?, ?, ?, ?, ?) "
@@ -980,50 +1013,31 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
                 + "  co_count = EXCLUDED.co_count, "
                 + "  weight = EXCLUDED.weight, "
                 + "  last_strengthened_at = EXCLUDED.last_strengthened_at";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            int count = 0;
-            for (Synapse synapse : synapses) {
-                ps.setString(1, namespace);
-                ps.setString(2, synapse.fromUnitId());
-                ps.setString(3, synapse.toUnitId());
-                ps.setString(4, synapse.relationKind());
-                ps.setLong(5, synapse.coActivationCount());
-                ps.setDouble(6, synapse.weight());
-                ps.setTimestamp(7, Timestamp.from(synapse.lastStrengthenedAt()));
-                ps.addBatch();
-                if (++count % BATCH_SIZE == 0) {
-                    ps.executeBatch();
-                }
-            }
-            ps.executeBatch();
-        }
+        PostgresJdbc.executeBatch(connection, sql, synapses, (conn, ps, synapse) -> {
+            ps.setString(1, namespace);
+            ps.setString(2, synapse.fromUnitId());
+            ps.setString(3, synapse.toUnitId());
+            ps.setString(4, synapse.relationKind());
+            ps.setLong(5, synapse.coActivationCount());
+            ps.setDouble(6, synapse.weight());
+            ps.setTimestamp(7, Timestamp.from(synapse.lastStrengthenedAt()));
+        });
     }
 
     private void upsertPostings(Connection connection, List<EngramPosting> postings) throws SQLException {
-        if (postings == null || postings.isEmpty()) {
-            return;
-        }
         String sql = "INSERT INTO assoc_engram_postings "
                 + "(namespace, unit_id, event_id, strength, engram_norm) "
                 + "VALUES (?, ?, ?, ?, ?) "
                 + "ON CONFLICT (namespace, unit_id, event_id) DO UPDATE SET "
                 + "  strength = EXCLUDED.strength, "
                 + "  engram_norm = EXCLUDED.engram_norm";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            int count = 0;
-            for (EngramPosting posting : postings) {
-                ps.setString(1, namespace);
-                ps.setString(2, posting.unitId());
-                ps.setString(3, posting.eventId());
-                ps.setDouble(4, posting.strength());
-                ps.setDouble(5, posting.engramNorm());
-                ps.addBatch();
-                if (++count % BATCH_SIZE == 0) {
-                    ps.executeBatch();
-                }
-            }
-            ps.executeBatch();
-        }
+        PostgresJdbc.executeBatch(connection, sql, postings, (conn, ps, posting) -> {
+            ps.setString(1, namespace);
+            ps.setString(2, posting.unitId());
+            ps.setString(3, posting.eventId());
+            ps.setDouble(4, posting.strength());
+            ps.setDouble(5, posting.engramNorm());
+        });
     }
 
     private List<MemoryUnit> readUnits(PreparedStatement ps) throws SQLException {
@@ -1060,16 +1074,5 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
             }
         }
         return synapses;
-    }
-
-    private List<String> readStringArray(Array array) throws SQLException {
-        if (array == null) {
-            return List.of();
-        }
-        Object raw = array.getArray();
-        if (!(raw instanceof String[] strings)) {
-            return List.of();
-        }
-        return List.of(strings);
     }
 }

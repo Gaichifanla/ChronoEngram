@@ -3,7 +3,8 @@ package com.jinjin.memory.infrastructure.persistence.postgres;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.MemoryUnitType;
 import com.jinjin.memory.domain.Synapse;
-import com.jinjin.memory.infrastructure.associative.AssociativeMemoryEngine;
+import com.jinjin.memory.infrastructure.associative.AssociativeScoring;
+import com.jinjin.memory.infrastructure.associative.AssociativeScoring.DirectedEdge;
 import com.jinjin.memory.infrastructure.associative.EncodedUnit;
 import com.jinjin.memory.infrastructure.associative.SparseUnitEncoder;
 import com.jinjin.memory.infrastructure.util.SnowflakeIdGenerator;
@@ -20,9 +21,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -31,7 +30,7 @@ import java.util.Map;
  * Streams events and postings directly to PostgreSQL via CopyManager in bounded chunks so JVM heap stays flat.
  */
 public class PostgresAssociativeBulkLoader {
-    private static final int MAX_OUTGOING_PER_UNIT = 64;
+    private static final int MAX_OUTGOING_PER_UNIT = AssociativeScoring.DEFAULT_MAX_OUTGOING_PER_UNIT;
     private static final int MAX_TRACKED_SYNAPSE_EDGES = 6_000_000;
 
     public record BulkLoadResult(
@@ -67,7 +66,7 @@ public class PostgresAssociativeBulkLoader {
 
     private final Map<String, UnitAccumulator> unitsByNorm = new HashMap<>(65_536);
     private final Map<String, UnitAccumulator> unitsById = new HashMap<>(65_536);
-    private final Map<String, Long> coCounts = new HashMap<>(262_144);
+    private final Map<DirectedEdge, Long> coCounts = new HashMap<>(262_144);
 
     private long eventsLoaded = 0L;
     private long postingsLoaded = 0L;
@@ -122,7 +121,7 @@ public class PostgresAssociativeBulkLoader {
                     unitsById.put(acc.id, acc);
                     appendUnitCopyRow(newUnitsBuf, acc, now);
                 } else {
-                    acc.type = preferredType(acc.type, eu.type());
+                    acc.type = AssociativeScoring.preferredType(acc.type, eu.type());
                 }
                 acc.docFreq++;
                 eventUnits.add(acc);
@@ -144,7 +143,8 @@ public class PostgresAssociativeBulkLoader {
                     if (u.type == MemoryUnitType.SCHEMA) {
                         continue;
                     }
-                    if (eventsLoaded >= 500 && u.docFreq >= 200 && ((double) u.docFreq / eventsLoaded) > 0.12) {
+                    if (eventsLoaded >= 500 && u.docFreq >= 200
+                            && ((double) u.docFreq / eventsLoaded) > AssociativeScoring.HUB_MAX_CORPUS_RATIO) {
                         continue;
                     }
                     if (!nonHubIds.contains(u.id)) {
@@ -157,18 +157,15 @@ public class PostgresAssociativeBulkLoader {
                         if (i == j) {
                             continue;
                         }
-                        coCounts.merge(fromId + "->" + nonHubIds.get(j), 1L, Long::sum);
+                        coCounts.merge(new DirectedEdge(fromId, nonHubIds.get(j)), 1L, Long::sum);
                     }
                 }
             }
         }
 
-        try (Connection conn = dataSource.getConnection()) {
-            PGConnection pgConn = conn.unwrap(PGConnection.class);
-            CopyManager copyManager = pgConn.getCopyAPI();
-            boolean prevAuto = conn.getAutoCommit();
-            conn.setAutoCommit(false);
-            try {
+        try {
+            PostgresJdbc.inTransactionVoid(dataSource, "PostgreSQL COPY 批量灌库失败", conn -> {
+                CopyManager copyManager = conn.unwrap(PGConnection.class).getCopyAPI();
                 if (!eventsBuf.isEmpty()) {
                     copyManager.copyIn(
                             "COPY memory_events (id, namespace, user_id, agent_id, session_id, topic_key, event_type, "
@@ -191,15 +188,7 @@ public class PostgresAssociativeBulkLoader {
                             new StringReader(postingsBuf.toString())
                     );
                 }
-                conn.commit();
-            } catch (SQLException e) {
-                conn.rollback();
-                throw e;
-            } finally {
-                conn.setAutoCommit(prevAuto);
-            }
-        } catch (SQLException e) {
-            throw new IOException("PostgreSQL COPY 批量灌库失败: " + e.getMessage(), e);
+            });
         } finally {
             copyElapsedNs += (System.nanoTime() - t0);
         }
@@ -214,113 +203,98 @@ public class PostgresAssociativeBulkLoader {
         long totalDocs = Math.max(1L, eventsLoaded);
         Instant now = Instant.now();
 
-        // 1. Compute top-64 directed non-Hub synapses
-        Map<String, List<Synapse>> outgoingByFrom = new HashMap<>();
-        for (Map.Entry<String, Long> entry : coCounts.entrySet()) {
-            String[] parts = entry.getKey().split("->", 2);
-            UnitAccumulator from = unitsById.get(parts[0]);
-            UnitAccumulator to = unitsById.get(parts[1]);
-            if (from == null || to == null || isHub(from, totalDocs) || isHub(to, totalDocs)) {
+        // 1. Compute top-64 directed non-Hub synapses via shared AssociativeScoring
+        List<Synapse> rawSynapses = new ArrayList<>();
+        for (Map.Entry<DirectedEdge, Long> entry : coCounts.entrySet()) {
+            DirectedEdge edge = entry.getKey();
+            UnitAccumulator from = unitsById.get(edge.fromUnitId());
+            UnitAccumulator to = unitsById.get(edge.toUnitId());
+            if (from == null || to == null
+                    || AssociativeScoring.isHub(from.type, from.docFreq, totalDocs)
+                    || AssociativeScoring.isHub(to.type, to.docFreq, totalDocs)) {
                 continue;
             }
-            double weight = directedWeight(entry.getValue(), from.docFreq, to.docFreq, totalDocs);
-            if (weight < 0.025) {
+            double weight = AssociativeScoring.directedWeight(entry.getValue(), from.docFreq, to.docFreq, totalDocs);
+            if (weight < AssociativeScoring.DEFAULT_MIN_SYNAPSE_WEIGHT) {
                 continue;
             }
-            outgoingByFrom.computeIfAbsent(from.id, ignored -> new ArrayList<>())
-                    .add(new Synapse(from.id, to.id, Synapse.RELATION_CO_OCCUR, weight, entry.getValue(), now));
+            rawSynapses.add(new Synapse(from.id, to.id, Synapse.RELATION_CO_OCCUR, weight, entry.getValue(), now));
         }
+        List<Synapse> cappedSynapses = AssociativeScoring.capOutgoingSynapses(rawSynapses, MAX_OUTGOING_PER_UNIT);
 
-        long synapsesLoaded = 0L;
-        try (Connection conn = dataSource.getConnection()) {
-            PGConnection pgConn = conn.unwrap(PGConnection.class);
-            CopyManager copyManager = pgConn.getCopyAPI();
-            boolean prevAuto = conn.getAutoCommit();
-            conn.setAutoCommit(false);
-            try {
-                // 2. Bulk update final doc_freq & stability on assoc_units via temp staging table
-                try (Statement st = conn.createStatement()) {
-                    st.execute("CREATE TEMP TABLE tmp_unit_stats (id VARCHAR(64), unit_type VARCHAR(32), doc_freq BIGINT, stability DOUBLE PRECISION) ON COMMIT DROP");
-                }
-                StringBuilder statsBuf = new StringBuilder(unitsById.size() * 48);
-                for (UnitAccumulator u : unitsById.values()) {
-                    double stability = Math.min(0.99, 0.45 + Math.log1p(u.docFreq) / 12.0);
-                    statsBuf.append(escapeCopy(u.id)).append('\t')
-                            .append(u.type.name()).append('\t')
-                            .append(u.docFreq).append('\t')
-                            .append(stability).append('\n');
-                }
-                if (!statsBuf.isEmpty()) {
-                    copyManager.copyIn("COPY tmp_unit_stats (id, unit_type, doc_freq, stability) FROM STDIN",
-                            new StringReader(statsBuf.toString()));
-                }
-                try (PreparedStatement ps = conn.prepareStatement(
-                        "UPDATE assoc_units u SET unit_type = t.unit_type, doc_freq = t.doc_freq, stability = t.stability "
-                                + "FROM tmp_unit_stats t WHERE u.namespace = ? AND u.id = t.id")) {
-                    ps.setString(1, config.namespace());
-                    ps.executeUpdate();
-                }
+        long synapsesLoaded = PostgresJdbc.inTransaction(dataSource, "PostgreSQL COPY 收尾统计失败", conn -> {
+            CopyManager copyManager = conn.unwrap(PGConnection.class).getCopyAPI();
+            // 2. Bulk update final doc_freq & stability on assoc_units via temp staging table
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TEMP TABLE tmp_unit_stats (id VARCHAR(64), unit_type VARCHAR(32), doc_freq BIGINT, stability DOUBLE PRECISION) ON COMMIT DROP");
+            }
+            StringBuilder statsBuf = new StringBuilder(unitsById.size() * 48);
+            for (UnitAccumulator u : unitsById.values()) {
+                double stability = AssociativeScoring.stabilityForDocFreq(u.docFreq);
+                statsBuf.append(escapeCopy(u.id)).append('\t')
+                        .append(u.type.name()).append('\t')
+                        .append(u.docFreq).append('\t')
+                        .append(stability).append('\n');
+            }
+            if (!statsBuf.isEmpty()) {
+                copyManager.copyIn("COPY tmp_unit_stats (id, unit_type, doc_freq, stability) FROM STDIN",
+                        new StringReader(statsBuf.toString()));
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE assoc_units u SET unit_type = t.unit_type, doc_freq = t.doc_freq, stability = t.stability "
+                            + "FROM tmp_unit_stats t WHERE u.namespace = ? AND u.id = t.id")) {
+                ps.setString(1, config.namespace());
+                ps.executeUpdate();
+            }
 
-                // 3. COPY capped top-64 synapses in chunks
-                StringBuilder synBuf = new StringBuilder(1 << 20);
-                for (List<Synapse> edges : outgoingByFrom.values()) {
-                    if (edges.size() > MAX_OUTGOING_PER_UNIT) {
-                        edges.sort(Comparator.comparingDouble(Synapse::weight).reversed()
-                                .thenComparing(Comparator.comparingLong(Synapse::coActivationCount).reversed()));
-                        edges = edges.subList(0, MAX_OUTGOING_PER_UNIT);
-                    }
-                    for (Synapse s : edges) {
-                        synBuf.append(escapeCopy(config.namespace())).append('\t')
-                                .append(escapeCopy(s.fromUnitId())).append('\t')
-                                .append(escapeCopy(s.toUnitId())).append('\t')
-                                .append(escapeCopy(s.relationKind())).append('\t')
-                                .append(s.coActivationCount()).append('\t')
-                                .append(s.weight()).append('\t')
-                                .append(s.lastStrengthenedAt()).append('\n');
-                        synapsesLoaded++;
-                        if (synBuf.length() >= (1 << 20)) {
-                            copyManager.copyIn(
-                                    "COPY assoc_synapses (namespace, from_unit_id, to_unit_id, relation_kind, co_count, weight, last_strengthened_at) FROM STDIN",
-                                    new StringReader(synBuf.toString())
-                            );
-                            synBuf.setLength(0);
-                        }
-                    }
-                }
-                if (!synBuf.isEmpty()) {
+            // 3. COPY capped top-64 synapses in chunks
+            long loaded = 0L;
+            StringBuilder synBuf = new StringBuilder(1 << 20);
+            for (Synapse s : cappedSynapses) {
+                synBuf.append(escapeCopy(config.namespace())).append('\t')
+                        .append(escapeCopy(s.fromUnitId())).append('\t')
+                        .append(escapeCopy(s.toUnitId())).append('\t')
+                        .append(escapeCopy(s.relationKind())).append('\t')
+                        .append(s.coActivationCount()).append('\t')
+                        .append(s.weight()).append('\t')
+                        .append(s.lastStrengthenedAt()).append('\n');
+                loaded++;
+                if (synBuf.length() >= (1 << 20)) {
                     copyManager.copyIn(
                             "COPY assoc_synapses (namespace, from_unit_id, to_unit_id, relation_kind, co_count, weight, last_strengthened_at) FROM STDIN",
                             new StringReader(synBuf.toString())
                     );
+                    synBuf.setLength(0);
                 }
-
-                // 4. Sync O(1) engram_count in assoc_compaction_state
-                try (PreparedStatement ps = conn.prepareStatement(
-                        "INSERT INTO assoc_compaction_state (namespace, last_compacted_at, runs_count, engram_count) "
-                                + "VALUES (?, NOW(), 0, ?) "
-                                + "ON CONFLICT (namespace) DO UPDATE SET engram_count = EXCLUDED.engram_count")) {
-                    ps.setString(1, config.namespace());
-                    ps.setLong(2, eventsLoaded);
-                    ps.executeUpdate();
-                }
-
-                conn.commit();
-            } catch (SQLException e) {
-                conn.rollback();
-                throw e;
-            } finally {
-                conn.setAutoCommit(prevAuto);
+            }
+            if (!synBuf.isEmpty()) {
+                copyManager.copyIn(
+                        "COPY assoc_synapses (namespace, from_unit_id, to_unit_id, relation_kind, co_count, weight, last_strengthened_at) FROM STDIN",
+                        new StringReader(synBuf.toString())
+                );
             }
 
-            // 5. Refresh PostgreSQL planner statistics so recursive CTE & LATERAL plans pick optimal index scans
-            try (Statement st = conn.createStatement()) {
-                st.execute("ANALYZE memory_events");
-                st.execute("ANALYZE assoc_units");
-                st.execute("ANALYZE assoc_synapses");
-                st.execute("ANALYZE assoc_engram_postings");
+            // 4. Sync O(1) engram_count in assoc_compaction_state
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO assoc_compaction_state (namespace, last_compacted_at, runs_count, engram_count) "
+                            + "VALUES (?, NOW(), 0, ?) "
+                            + "ON CONFLICT (namespace) DO UPDATE SET engram_count = EXCLUDED.engram_count")) {
+                ps.setString(1, config.namespace());
+                ps.setLong(2, eventsLoaded);
+                ps.executeUpdate();
             }
+            return loaded;
+        });
+
+        // 5. Refresh PostgreSQL planner statistics so recursive CTE & LATERAL plans pick optimal index scans
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute("ANALYZE memory_events");
+            st.execute("ANALYZE assoc_units");
+            st.execute("ANALYZE assoc_synapses");
+            st.execute("ANALYZE assoc_engram_postings");
         } catch (SQLException e) {
-            throw new IOException("PostgreSQL COPY 收尾统计与 ANALYZE 失败: " + e.getMessage(), e);
+            throw new IOException("PostgreSQL COPY ANALYZE 失败: " + e.getMessage(), e);
         }
 
         long finalizeMs = (System.nanoTime() - tFinalize) / 1_000_000L;
@@ -422,36 +396,5 @@ public class PostgresAssociativeBulkLoader {
         }
         sb.append('}');
         return sb.toString();
-    }
-
-    private static boolean isHub(UnitAccumulator u, long totalDocs) {
-        if (u.type == MemoryUnitType.SCHEMA) {
-            return true;
-        }
-        return totalDocs >= 30 && u.docFreq >= 20 && ((double) u.docFreq / totalDocs) > 0.12;
-    }
-
-    private static double directedWeight(long coCount, long fromDocFreq, long toDocFreq, long totalDocs) {
-        double condProb = (double) coCount / (Math.max(1L, fromDocFreq) + 0.8);
-        long n = Math.max(2L, totalDocs);
-        long df = Math.max(1L, Math.min(toDocFreq, n));
-        double idfB = Math.max(0.15, Math.min(1.0,
-                Math.log1p((double) (n + 1) / (df + 1)) / Math.log1p((double) (n + 2) / 2.0)));
-        double raw = condProb * (0.25 + 0.75 * idfB);
-        return Math.max(0.02, Math.min(0.99, raw));
-    }
-
-    private static MemoryUnitType preferredType(MemoryUnitType existing, MemoryUnitType incoming) {
-        return typePriority(incoming) < typePriority(existing) ? incoming : existing;
-    }
-
-    private static int typePriority(MemoryUnitType type) {
-        return switch (type) {
-            case ENTITY -> 0;
-            case CONCEPT -> 1;
-            case FEATURE -> 2;
-            case THEME -> 3;
-            case SCHEMA -> 4;
-        };
     }
 }

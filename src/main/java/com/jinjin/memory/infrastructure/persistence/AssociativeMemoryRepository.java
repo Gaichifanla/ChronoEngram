@@ -4,10 +4,13 @@ import com.jinjin.memory.domain.AssociativeMemoryStats;
 import com.jinjin.memory.domain.CompactionState;
 import com.jinjin.memory.domain.MemoryUnit;
 import com.jinjin.memory.domain.Synapse;
+import com.jinjin.memory.infrastructure.associative.AssociativeScoring;
 
 import java.io.IOException;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -24,6 +27,45 @@ public interface AssociativeMemoryRepository {
     }
 
     record ScoredEventId(String eventId, double score, List<String> matchedUnitIds) {
+    }
+
+    /**
+     * Immutable parameter object for single-round-trip multi-hop associative spreading and posting scoring.
+     */
+    record SpreadQuery(
+            Map<String, Double> seedActivations,
+            long totalDocs,
+            int maxHops,
+            Set<String> relationKinds,
+            double minSynapseWeight,
+            int limitPerUnit,
+            int activeUnitLimit,
+            double selfDecay,
+            double spreadFactor,
+            double minPropagation,
+            int postingCapPerUnit,
+            int resultLimit
+    ) {
+        public boolean hasSeeds() {
+            return seedActivations != null && !seedActivations.isEmpty();
+        }
+
+        public boolean hasRelationFilter() {
+            return relationKinds != null && !relationKinds.isEmpty();
+        }
+    }
+
+    static Map<String, Long> countUnitIds(Collection<String> unitIds) {
+        if (unitIds == null || unitIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Long> deltas = new LinkedHashMap<>();
+        for (String id : unitIds) {
+            if (id != null && !id.isBlank()) {
+                deltas.merge(id, 1L, Long::sum);
+            }
+        }
+        return deltas;
     }
 
     long countEngrams() throws IOException;
@@ -55,20 +97,7 @@ public interface AssociativeMemoryRepository {
      * + inverted posting aggregation in a single database round-trip (e.g. PostgreSQL WITH RECURSIVE CTE)
      * or zero-copy in-memory pass. Returns {@link Optional#empty()} to fall back to step-by-step spreading.
      */
-    default Optional<List<ScoredEventId>> spreadAndScoreBySeeds(
-            Map<String, Double> seedActivations,
-            long totalDocs,
-            int maxHops,
-            Set<String> relationKinds,
-            double minSynapseWeight,
-            int limitPerUnit,
-            int activeUnitLimit,
-            double selfDecay,
-            double spreadFactor,
-            double minPropagation,
-            int postingCapPerUnit,
-            int resultLimit
-    ) throws IOException {
+    default Optional<List<ScoredEventId>> spreadAndScoreBySeeds(SpreadQuery query) throws IOException {
         return Optional.empty();
     }
 
@@ -88,6 +117,16 @@ public interface AssociativeMemoryRepository {
 
     void touchActivatedUnits(Collection<String> unitIds, Instant activatedAt) throws IOException;
 
+    /**
+     * Batched plasticity update applying aggregated activation counts per unit (used by async lock-free recall flushing).
+     */
+    default void touchActivatedUnitCounts(Map<String, Long> unitDeltas, Instant activatedAt) throws IOException {
+        if (unitDeltas == null || unitDeltas.isEmpty()) {
+            return;
+        }
+        touchActivatedUnits(unitDeltas.keySet(), activatedAt);
+    }
+
     // --- LSM-style background consolidation & compaction hooks ---
 
     CompactionState loadCompactionState() throws IOException;
@@ -101,6 +140,28 @@ public interface AssociativeMemoryRepository {
     Map<String, List<EngramPosting>> findPostingsByEventIds(Collection<String> eventIds) throws IOException;
 
     int pruneDeletedEventPostings(Set<String> activeEventIds) throws IOException;
+
+    /**
+     * Returns true when this repository supports zero-heap set-based Major Compaction inside the database
+     * (e.g., PostgreSQL), so scheduled Major cycles avoid loading millions of events into JVM heap.
+     */
+    default boolean supportsInPlaceMajorCompaction() {
+        return false;
+    }
+
+    /**
+     * Returns IDs of super-Hub units (SCHEMA or doc_freq >= 20 and doc_freq/totalDocs > 0.12) without
+     * loading the full unit dictionary into JVM heap when backed by SQL.
+     */
+    default Set<String> findHubUnitIds(long totalDocs) throws IOException {
+        Set<String> hubs = new LinkedHashSet<>();
+        for (MemoryUnit unit : loadAllUnits()) {
+            if (AssociativeScoring.isHub(unit, totalDocs)) {
+                hubs.add(unit.id());
+            }
+        }
+        return hubs;
+    }
 
     /**
      * Optional set-based in-database global synapse weight recalibration (avoids loading millions

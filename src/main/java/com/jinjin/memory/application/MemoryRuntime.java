@@ -347,6 +347,9 @@ public final class MemoryRuntime implements AutoCloseable {
         if (embeddedScheduler != null) {
             embeddedScheduler.close();
         }
+        for (AssociativeConsolidator consolidator : consolidatorsByNamespace.values()) {
+            consolidator.flushPendingTouches();
+        }
         if (postgresDataSource != null && !postgresDataSource.isClosed()) {
             postgresDataSource.close();
         }

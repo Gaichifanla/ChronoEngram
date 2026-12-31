@@ -1,15 +1,23 @@
 package com.jinjin.memory.infrastructure.associative;
 
+import com.jinjin.memory.domain.AssociativeMemoryStats;
+import com.jinjin.memory.domain.CompactionState;
 import com.jinjin.memory.domain.ContextPack;
+import com.jinjin.memory.domain.EventRelationType;
 import com.jinjin.memory.domain.EventType;
 import com.jinjin.memory.domain.MemoryEvent;
+import com.jinjin.memory.domain.MemoryEventRelation;
 import com.jinjin.memory.domain.MemoryUnit;
 import com.jinjin.memory.domain.MemoryUnitType;
+import com.jinjin.memory.domain.RecallMode;
 import com.jinjin.memory.domain.RecallRequest;
+import com.jinjin.memory.domain.Synapse;
 import com.jinjin.memory.domain.TemporalPrecision;
 import com.jinjin.memory.domain.TemporalRange;
+import com.jinjin.memory.infrastructure.persistence.AssociativeMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.JsonlAssociativeMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.JsonlMemoryRepository;
+import com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository;
 import com.jinjin.memory.infrastructure.recall.AssociativeRetriever;
 import com.jinjin.memory.infrastructure.recall.HybridRecallPipeline;
 import com.jinjin.memory.infrastructure.recall.InMemoryLexicalRetriever;
@@ -21,9 +29,12 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -171,8 +182,7 @@ class AssociativeMemoryEngineTest {
     @Test
     void queryPrimitivesSupportRelationKindsMultiEntityCuesTagsAndEventTypes(@TempDir Path tempDir) throws IOException {
         JsonlMemoryRepository memoryRepo = new JsonlMemoryRepository(tempDir.resolve("memories.jsonl"));
-        com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository timelineRepo =
-                new com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository(tempDir.resolve("timeline"));
+        JsonlMemoryTimelineRepository timelineRepo = new JsonlMemoryTimelineRepository(tempDir.resolve("timeline"));
         JsonlAssociativeMemoryRepository assocRepo = new JsonlAssociativeMemoryRepository(tempDir.resolve("associative"));
         AssociativeMemoryEngine engine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
         AssociativeConsolidator consolidator = new AssociativeConsolidator(
@@ -195,8 +205,8 @@ class AssociativeMemoryEngineTest {
             engine.learn(e);
         }
         // Explicitly link e1 -> e2 via CORRECTION relation (no shared CO_OCCUR units!)
-        timelineRepo.append(new com.jinjin.memory.domain.MemoryEventRelation(
-                "rel-c1", "release-plan", "e1", "e2", com.jinjin.memory.domain.EventRelationType.CORRECTS, 0.95
+        timelineRepo.append(new MemoryEventRelation(
+                "rel-c1", "release-plan", "e1", "e2", EventRelationType.CORRECTS, 0.95
         ));
         consolidator.consolidateMinor();
 
@@ -213,8 +223,8 @@ class AssociativeMemoryEngineTest {
         ContextPack coOccurOnly = pipeline.execute(
                 RecallRequest.builder()
                         .cue("灰度流量")
-                        .mode(com.jinjin.memory.domain.RecallMode.FAST)
-                        .relationKinds(List.of(com.jinjin.memory.domain.Synapse.RELATION_CO_OCCUR))
+                        .mode(RecallMode.FAST)
+                        .relationKinds(List.of(Synapse.RELATION_CO_OCCUR))
                         .build(),
                 Optional.empty()
         );
@@ -224,8 +234,8 @@ class AssociativeMemoryEngineTest {
         ContextPack correctionPerspective = pipeline.execute(
                 RecallRequest.builder()
                         .cue("灰度流量")
-                        .mode(com.jinjin.memory.domain.RecallMode.FAST)
-                        .relationKinds(List.of(com.jinjin.memory.domain.Synapse.RELATION_CORRECTION))
+                        .mode(RecallMode.FAST)
+                        .relationKinds(List.of(Synapse.RELATION_CORRECTION))
                         .build(),
                 Optional.empty()
         );
@@ -238,7 +248,7 @@ class AssociativeMemoryEngineTest {
                         .cue("")
                         .entityCues(List.of("Redis"))
                         .requiredTags(List.of("故障"))
-                        .mode(com.jinjin.memory.domain.RecallMode.FAST)
+                        .mode(RecallMode.FAST)
                         .build(),
                 Optional.empty()
         );
@@ -249,7 +259,7 @@ class AssociativeMemoryEngineTest {
                 RecallRequest.builder()
                         .entityCues(List.of("Redis"))
                         .eventTypes(List.of(EventType.CORRECTION))
-                        .mode(com.jinjin.memory.domain.RecallMode.DEEP)
+                        .mode(RecallMode.DEEP)
                         .build(),
                 Optional.empty()
         );
@@ -259,8 +269,7 @@ class AssociativeMemoryEngineTest {
     @Test
     void scaleBenchmarkMaintainsMultiHopRecallZeroHubLeakAndLowLatency(@TempDir Path tempDir) throws IOException {
         JsonlMemoryRepository memoryRepo = new JsonlMemoryRepository(tempDir.resolve("memory.jsonl"));
-        com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository timelineRepo =
-                new com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository(tempDir.resolve("timeline"));
+        JsonlMemoryTimelineRepository timelineRepo = new JsonlMemoryTimelineRepository(tempDir.resolve("timeline"));
         JsonlAssociativeMemoryRepository assocRepo = new JsonlAssociativeMemoryRepository(tempDir.resolve("associative"));
 
         AssociativeBenchmarkRunner runner = new AssociativeBenchmarkRunner();
@@ -279,6 +288,90 @@ class AssociativeMemoryEngineTest {
                 "CO_OCCUR perspective must stay isolated from CORRECTION-only bridges");
         assertTrue(report.overallP95Ms() < 50.0,
                 "Expected P95 latency < 50ms at 1.5K scale, got: " + report.overallP95Ms() + " ms");
+    }
+
+    @Test
+    void lockFreeAsyncTouchCoalescesAndFlushesCleanly(@TempDir Path tempDir) throws IOException {
+        JsonlAssociativeMemoryRepository assocRepo = new JsonlAssociativeMemoryRepository(tempDir.resolve("associative"));
+        AssociativeMemoryEngine engine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
+        Instant now = Instant.parse("2026-12-20T00:00:00Z");
+
+        engine.learn(event("e1", "极光缓存", EventType.OBSERVATION,
+                "陈明优化了极光缓存的命中率。", List.of("陈明", "极光缓存"), now));
+
+        // 3 consecutive recalls must NOT block on sync writes; instead they coalesce in pendingTouches
+        for (int i = 0; i < 3; i++) {
+            List<AssociativeMemoryEngine.AssociativeCandidate> hits =
+                    engine.recallCandidates("陈明", 5, AssociativeMemoryEngine.RecallMode.FAST);
+            assertFalse(hits.isEmpty());
+        }
+        assertTrue(engine.pendingTouchCount() > 0, "Expected coalesced pending unit touches before flush");
+
+        int flushed = engine.flushPendingTouches();
+        assertTrue(flushed > 0, "Expected flushPendingTouches to write coalesced activation counts");
+        assertEquals(0, engine.pendingTouchCount());
+
+        MemoryUnit unit = assocRepo.findUnitsByNormalizedLabels(List.of("陈明")).getFirst();
+        assertEquals(3L, unit.activationCount(), "Expected 3 coalesced recalls to add +3 activation_count");
+    }
+
+    @Test
+    void chineseCompoundNounsArePreservedBySparseUnitEncoder() {
+        SparseUnitEncoder encoder = new SparseUnitEncoder();
+        Instant now = Instant.parse("2026-12-20T00:00:00Z");
+        MemoryEvent e = event("e1", "复盘记录", EventType.OBSERVATION,
+                "每日站会与周例会同步了未来规划和要点汇总。", List.of(), now);
+
+        List<String> labels = encoder.encodeRecord(e).stream().map(EncodedUnit::label).toList();
+        assertTrue(labels.contains("每日站会"), "Expected 每日站会 to stay intact, got: " + labels);
+        assertTrue(labels.contains("周例会同步"), "Expected 周例会同步 to stay intact, got: " + labels);
+        assertTrue(labels.contains("未来规划"), "Expected 未来规划 to stay intact, got: " + labels);
+        assertTrue(labels.contains("要点汇总"), "Expected 要点汇总 to stay intact, got: " + labels);
+        assertFalse(labels.contains("每日站"), "Should not slice 每日站会 at 会");
+        assertFalse(labels.contains("周例"), "Should not slice 周例会 at 会");
+    }
+
+    @Test
+    void autoEscalationReusesResolvedSeedsWithoutDuplicateCueLookup(@TempDir Path tempDir) throws IOException {
+        JsonlAssociativeMemoryRepository delegate = new JsonlAssociativeMemoryRepository(tempDir.resolve("associative"));
+        AtomicInteger cueSearchCalls = new AtomicInteger();
+        AssociativeMemoryRepository countingRepo = new AssociativeMemoryRepository() {
+            @Override public long countEngrams() throws IOException { return delegate.countEngrams(); }
+            @Override public AssociativeMemoryStats stats() throws IOException { return delegate.stats(); }
+            @Override public List<MemoryUnit> findUnitsByNormalizedLabels(Collection<String> labels) throws IOException { return delegate.findUnitsByNormalizedLabels(labels); }
+            @Override public List<MemoryUnit> searchUnitsByCue(String cue, Collection<String> terms, int limit) throws IOException {
+                cueSearchCalls.incrementAndGet();
+                return delegate.searchUnitsByCue(cue, terms, limit);
+            }
+            @Override public Map<String, MemoryUnit> findUnitsByIds(Collection<String> ids) throws IOException { return delegate.findUnitsByIds(ids); }
+            @Override public List<Synapse> findSynapsesBetween(Collection<String> ids, String kind) throws IOException { return delegate.findSynapsesBetween(ids, kind); }
+            @Override public List<Synapse> findOutgoingSynapses(Collection<String> from, Set<String> kinds, double minW, int lim) throws IOException { return delegate.findOutgoingSynapses(from, kinds, minW, lim); }
+            @Override public List<ScoredEventId> scoreEngramsByUnits(Map<String, Double> acts, int limit) throws IOException { return delegate.scoreEngramsByUnits(acts, limit); }
+            @Override public void upsertIncremental(List<MemoryUnit> u, List<Synapse> s, List<EngramPosting> p) throws IOException { delegate.upsertIncremental(u, s, p); }
+            @Override public void deletePostingsForEvent(String eventId) throws IOException { delegate.deletePostingsForEvent(eventId); }
+            @Override public void replaceAll(List<MemoryUnit> u, List<Synapse> s, List<EngramPosting> p) throws IOException { delegate.replaceAll(u, s, p); }
+            @Override public void touchActivatedUnits(Collection<String> ids, Instant at) throws IOException { delegate.touchActivatedUnits(ids, at); }
+            @Override public CompactionState loadCompactionState() throws IOException { return delegate.loadCompactionState(); }
+            @Override public void saveCompactionState(CompactionState state) throws IOException { delegate.saveCompactionState(state); }
+            @Override public List<MemoryUnit> loadAllUnits() throws IOException { return delegate.loadAllUnits(); }
+            @Override public List<Synapse> loadAllSynapses() throws IOException { return delegate.loadAllSynapses(); }
+            @Override public Map<String, List<EngramPosting>> findPostingsByEventIds(Collection<String> ids) throws IOException { return delegate.findPostingsByEventIds(ids); }
+            @Override public int pruneDeletedEventPostings(Set<String> ids) throws IOException { return delegate.pruneDeletedEventPostings(ids); }
+            @Override public int pruneHubAndWeakSynapses(Set<String> hubs, double minW, int cap) throws IOException { return delegate.pruneHubAndWeakSynapses(hubs, minW, cap); }
+            @Override public boolean compactStorage() throws IOException { return delegate.compactStorage(); }
+        };
+
+        AssociativeMemoryEngine engine = new AssociativeMemoryEngine(countingRepo, new SparseUnitEncoder());
+        Instant now = Instant.parse("2026-12-20T00:00:00Z");
+        engine.learn(event("e1", "链A", EventType.OBSERVATION, "SeedAlpha 关联 BridgeBeta", List.of("SeedAlpha", "BridgeBeta"), now));
+        engine.learn(event("e2", "链B", EventType.OBSERVATION, "BridgeBeta 关联 MidGamma", List.of("BridgeBeta", "MidGamma"), now.plusSeconds(10)));
+        engine.learn(event("e3", "链C", EventType.OBSERVATION, "MidGamma 关联 LeafDelta", List.of("MidGamma", "LeafDelta"), now.plusSeconds(20)));
+
+        // topK=5 forces FAST -> DEEP escalation, yet searchUnitsByCue must be invoked only ONCE
+        List<AssociativeMemoryEngine.AssociativeCandidate> hits =
+                engine.recallCandidatesAuto("SeedAlpha", List.of(), 5, 10, Set.of());
+        assertEquals(1, cueSearchCalls.get(), "AUTO escalation must reuse resolved seeds instead of re-querying cue units");
+        assertTrue(hits.stream().anyMatch(c -> c.eventId().equals("e3")), "Expected DEEP escalation to reach 3-hop event e3");
     }
 
     private static MemoryEvent event(

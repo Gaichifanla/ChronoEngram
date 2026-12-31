@@ -46,6 +46,7 @@ public final class AssociativeBenchmarkMain {
         int batchSize = 50_000;
         boolean runMajor = true;
         boolean keepData = false;
+        boolean explain = false;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -66,6 +67,7 @@ public final class AssociativeBenchmarkMain {
                 }
                 case "--no-major" -> runMajor = false;
                 case "--keep-data" -> keepData = true;
+                case "--explain" -> explain = true;
                 default -> {
                     // ignore unknown args
                 }
@@ -94,7 +96,7 @@ public final class AssociativeBenchmarkMain {
             StreamingStressReport report = runner.runStreamingEncoderStress(config.totalEvents(), config.batchSize(), config.seed());
             System.out.println(report.formatMarkdown());
         } else if ("pg".equals(backend) || "postgres".equals(backend) || "postgresql".equals(backend)) {
-            runPostgresBenchmark(runner, config, keepData);
+            runPostgresBenchmark(runner, config, keepData, explain);
         } else {
             runJsonlBenchmark(runner, config, keepData);
         }
@@ -131,7 +133,8 @@ public final class AssociativeBenchmarkMain {
     private static void runPostgresBenchmark(
             AssociativeBenchmarkRunner runner,
             BenchmarkConfig config,
-            boolean keepData
+            boolean keepData,
+            boolean explain
     ) throws IOException {
         String benchNamespace = "bench_" + System.currentTimeMillis();
         PostgresConfig base = PostgresConfig.fromEnvironment();
@@ -159,7 +162,8 @@ public final class AssociativeBenchmarkMain {
                         memoryRepo,
                         timelineRepo,
                         assocRepo,
-                        config
+                        config,
+                        explain
                 );
                 System.out.println(report.formatMarkdown());
             } finally {

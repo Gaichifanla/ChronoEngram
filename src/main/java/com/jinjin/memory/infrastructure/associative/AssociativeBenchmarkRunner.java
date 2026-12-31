@@ -16,11 +16,13 @@ import com.jinjin.memory.infrastructure.persistence.MemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.MemoryTimelineRepository;
 import com.jinjin.memory.infrastructure.persistence.postgres.PostgresAssociativeBulkLoader;
 import com.jinjin.memory.infrastructure.persistence.postgres.PostgresAssociativeBulkLoader.BulkLoadResult;
+import com.jinjin.memory.infrastructure.persistence.postgres.PostgresAssociativeMemoryRepository;
 import com.jinjin.memory.infrastructure.persistence.postgres.PostgresConfig;
 import com.jinjin.memory.infrastructure.util.TextNormalizer;
 
 import javax.sql.DataSource;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -31,8 +33,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -285,6 +285,21 @@ public class AssociativeBenchmarkRunner {
             AssociativeMemoryRepository associativeRepository,
             BenchmarkConfig config
     ) throws IOException {
+        return runPostgresStreaming(
+                backendName, dataSource, pgConfig, memoryRepository, timelineRepository, associativeRepository, config, false
+        );
+    }
+
+    public BenchmarkReport runPostgresStreaming(
+            String backendName,
+            DataSource dataSource,
+            PostgresConfig pgConfig,
+            MemoryRepository memoryRepository,
+            MemoryTimelineRepository timelineRepository,
+            AssociativeMemoryRepository associativeRepository,
+            BenchmarkConfig config,
+            boolean printExplainPlan
+    ) throws IOException {
         SparseUnitEncoder encoder = new SparseUnitEncoder();
         AssociativeMemoryEngine engine = new AssociativeMemoryEngine(associativeRepository, encoder);
         AssociativeConsolidator consolidator = new AssociativeConsolidator(
@@ -318,7 +333,7 @@ public class AssociativeBenchmarkRunner {
                             done, bgCount, done / sec);
                 }
             } catch (IOException ex) {
-                throw new java.io.UncheckedIOException(ex);
+                throw new UncheckedIOException(ex);
             }
         });
 
@@ -368,7 +383,7 @@ public class AssociativeBenchmarkRunner {
                 ? 0.0
                 : (double) totalChars.get() / (loadResult.eventsLoaded() + golden.events().size());
 
-        return evaluateQueriesAndBuildReport(
+        BenchmarkReport report = evaluateQueriesAndBuildReport(
                 backendName,
                 totalCount,
                 "2025-01-01 .. 2025-12-31 (365d)",
@@ -385,6 +400,21 @@ public class AssociativeBenchmarkRunner {
                 majorMs,
                 majorPruned
         );
+
+        if (printExplainPlan
+                && associativeRepository instanceof PostgresAssociativeMemoryRepository pgRepo
+                && !golden.queries().isEmpty()) {
+            GoldenQuery sample = golden.queries().getFirst();
+            AssociativeMemoryEngine.ResolvedSeeds seeds = engine.resolveSeeds(sample.query(), sample.explicitEntities());
+            List<String> plan = pgRepo.explainRecursiveSpread(
+                    sample.mode().toSpreadQuery(seeds.activations(), seeds.totalDocs(), sample.relationKinds(), 16)
+            );
+            System.out.println("\n=== PostgreSQL 16 EXPLAIN (ANALYZE, BUFFERS) [Sample: " + sample.category() + "] ===");
+            plan.forEach(System.out::println);
+        }
+
+        engine.flushPendingTouches();
+        return report;
     }
 
     /**
@@ -437,8 +467,8 @@ public class AssociativeBenchmarkRunner {
 
         int hubCount = 0;
         for (long[] box : docFreqByNorm.values()) {
-            boolean schema = box[1] == 1L;
-            if (schema || (totalEvents >= 30 && box[0] >= 20 && ((double) box[0] / totalEvents) > 0.12)) {
+            MemoryUnitType unitType = box[1] == 1L ? MemoryUnitType.SCHEMA : MemoryUnitType.ENTITY;
+            if (AssociativeScoring.isHub(unitType, box[0], totalEvents)) {
                 hubCount++;
             }
         }

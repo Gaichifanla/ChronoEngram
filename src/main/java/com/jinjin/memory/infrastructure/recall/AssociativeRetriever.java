@@ -49,24 +49,21 @@ public final class AssociativeRetriever implements CandidateRetriever {
         int limit = context.candidateLimit();
         RecallMode mode = request.mode();
 
-        Map<String, AssociativeCandidate> merged = new LinkedHashMap<>();
+        List<AssociativeCandidate> rawHits;
         if (mode == RecallMode.DEEP) {
-            for (AssociativeCandidate hit : associativeEngine.recallCandidates(
-                    cue, entityCues, limit, AssociativeMemoryEngine.RecallMode.DEEP, relationKinds)) {
-                merged.put(hit.eventId(), hit);
-            }
+            rawHits = associativeEngine.recallCandidates(
+                    cue, entityCues, limit, AssociativeMemoryEngine.RecallMode.DEEP, relationKinds);
+        } else if (mode == RecallMode.FAST) {
+            rawHits = associativeEngine.recallCandidates(
+                    cue, entityCues, limit, AssociativeMemoryEngine.RecallMode.FAST, relationKinds);
         } else {
-            for (AssociativeCandidate hit : associativeEngine.recallCandidates(
-                    cue, entityCues, limit, AssociativeMemoryEngine.RecallMode.FAST, relationKinds)) {
-                merged.put(hit.eventId(), hit);
-            }
-            // Only escalate to DEEP 3-hop exploration when mode is AUTO and fast results are thin
-            if (mode == RecallMode.AUTO && merged.size() < request.topK()) {
-                for (AssociativeCandidate hit : associativeEngine.recallCandidates(
-                        cue, entityCues, limit, AssociativeMemoryEngine.RecallMode.DEEP, relationKinds)) {
-                    merged.putIfAbsent(hit.eventId(), hit);
-                }
-            }
+            rawHits = associativeEngine.recallCandidatesAuto(
+                    cue, entityCues, request.topK(), limit, relationKinds);
+        }
+
+        Map<String, AssociativeCandidate> merged = new LinkedHashMap<>();
+        for (AssociativeCandidate hit : rawHits) {
+            merged.putIfAbsent(hit.eventId(), hit);
         }
 
         if (merged.isEmpty()) {

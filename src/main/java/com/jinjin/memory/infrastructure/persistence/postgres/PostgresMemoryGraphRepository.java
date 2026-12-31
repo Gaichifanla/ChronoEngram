@@ -8,7 +8,6 @@ import com.jinjin.memory.infrastructure.persistence.MemoryGraphRepository;
 
 import javax.sql.DataSource;
 import java.io.IOException;
-import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -92,29 +91,8 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
         if (nodes == null || nodes.isEmpty()) {
             return;
         }
-        try (Connection connection = dataSource.getConnection()) {
-            boolean previousAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try (PreparedStatement ps = connection.prepareStatement(UPSERT_NODE_SQL)) {
-                int count = 0;
-                for (MemoryNode node : nodes) {
-                    bindNode(connection, ps, node);
-                    ps.addBatch();
-                    if (++count % 500 == 0) {
-                        ps.executeBatch();
-                    }
-                }
-                ps.executeBatch();
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(previousAutoCommit);
-            }
-        } catch (SQLException e) {
-            throw new IOException("写入 PostgreSQL memory_graph_nodes 失败: " + e.getMessage(), e);
-        }
+        PostgresJdbc.inTransactionVoid(dataSource, "写入 PostgreSQL memory_graph_nodes 失败",
+                connection -> PostgresJdbc.executeBatch(connection, UPSERT_NODE_SQL, nodes, this::bindNode));
     }
 
     @Override
@@ -127,29 +105,9 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
         if (links == null || links.isEmpty()) {
             return;
         }
-        try (Connection connection = dataSource.getConnection()) {
-            boolean previousAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try (PreparedStatement ps = connection.prepareStatement(UPSERT_LINK_SQL)) {
-                int count = 0;
-                for (MemoryLink link : links) {
-                    bindLink(ps, link);
-                    ps.addBatch();
-                    if (++count % 500 == 0) {
-                        ps.executeBatch();
-                    }
-                }
-                ps.executeBatch();
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(previousAutoCommit);
-            }
-        } catch (SQLException e) {
-            throw new IOException("写入 PostgreSQL memory_graph_links 失败: " + e.getMessage(), e);
-        }
+        PostgresJdbc.inTransactionVoid(dataSource, "写入 PostgreSQL memory_graph_links 失败",
+                connection -> PostgresJdbc.executeBatch(connection, UPSERT_LINK_SQL, links,
+                        (conn, ps, link) -> bindLink(ps, link)));
     }
 
     @Override
@@ -196,41 +154,29 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
 
     @Override
     public void clear() throws IOException {
-        try (Connection connection = dataSource.getConnection()) {
-            boolean previousAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                try (PreparedStatement delLinks = connection.prepareStatement(
-                        "DELETE FROM memory_graph_links WHERE namespace = ?")) {
-                    delLinks.setString(1, namespace);
-                    delLinks.executeUpdate();
-                }
-                try (PreparedStatement delNodes = connection.prepareStatement(
-                        "DELETE FROM memory_graph_nodes WHERE namespace = ?")) {
-                    delNodes.setString(1, namespace);
-                    delNodes.executeUpdate();
-                }
-                connection.commit();
-            } catch (SQLException e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(previousAutoCommit);
+        PostgresJdbc.inTransactionVoid(dataSource, "清空 PostgreSQL 图表失败", connection -> {
+            try (PreparedStatement delLinks = connection.prepareStatement(
+                    "DELETE FROM memory_graph_links WHERE namespace = ?")) {
+                delLinks.setString(1, namespace);
+                delLinks.executeUpdate();
             }
-        } catch (SQLException e) {
-            throw new IOException("清空 PostgreSQL 图表失败: " + e.getMessage(), e);
-        }
+            try (PreparedStatement delNodes = connection.prepareStatement(
+                    "DELETE FROM memory_graph_nodes WHERE namespace = ?")) {
+                delNodes.setString(1, namespace);
+                delNodes.executeUpdate();
+            }
+        });
     }
 
     private void bindNode(Connection connection, PreparedStatement ps, MemoryNode node) throws SQLException {
         ps.setString(1, node.id());
         ps.setString(2, namespace);
         ps.setString(3, node.layer().name());
-        ps.setString(4, safe(node.label()));
-        ps.setString(5, safe(node.summary()));
-        ps.setString(6, safe(node.content()));
-        ps.setArray(7, toTextArray(connection, node.keywords()));
-        ps.setArray(8, toTextArray(connection, node.entities()));
+        ps.setString(4, PostgresJdbc.safe(node.label()));
+        ps.setString(5, PostgresJdbc.safe(node.summary()));
+        ps.setString(6, PostgresJdbc.safe(node.content()));
+        ps.setArray(7, PostgresJdbc.toTextArray(connection, node.keywords()));
+        ps.setArray(8, PostgresJdbc.toTextArray(connection, node.entities()));
         ps.setDouble(9, node.confidence());
         ps.setInt(10, node.importance());
         ps.setTimestamp(11, Timestamp.from(node.createdAt()));
@@ -258,11 +204,11 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
                 nodes.add(new MemoryNode(
                         rs.getString("id"),
                         MemoryLayer.valueOf(rs.getString("layer")),
-                        safe(rs.getString("label")),
-                        safe(rs.getString("summary")),
-                        safe(rs.getString("content")),
-                        fromTextArray(rs.getArray("keywords")),
-                        fromTextArray(rs.getArray("entities")),
+                        PostgresJdbc.safe(rs.getString("label")),
+                        PostgresJdbc.safe(rs.getString("summary")),
+                        PostgresJdbc.safe(rs.getString("content")),
+                        PostgresJdbc.fromStringArray(rs.getArray("keywords")),
+                        PostgresJdbc.fromStringArray(rs.getArray("entities")),
                         rs.getDouble("confidence"),
                         rs.getInt("importance"),
                         rs.getTimestamp("created_at").toInstant(),
@@ -273,34 +219,5 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
             }
         }
         return nodes;
-    }
-
-    private static Array toTextArray(Connection connection, List<String> values) throws SQLException {
-        String[] array = (values == null || values.isEmpty()) ? new String[0] : values.toArray(String[]::new);
-        return connection.createArrayOf("text", array);
-    }
-
-    private static List<String> fromTextArray(Array sqlArray) throws SQLException {
-        if (sqlArray == null) {
-            return List.of();
-        }
-        Object raw = sqlArray.getArray();
-        if (raw instanceof String[] strings) {
-            return List.of(strings);
-        }
-        if (raw instanceof Object[] objects) {
-            List<String> list = new ArrayList<>(objects.length);
-            for (Object item : objects) {
-                if (item != null) {
-                    list.add(item.toString());
-                }
-            }
-            return List.copyOf(list);
-        }
-        return List.of();
-    }
-
-    private static String safe(String value) {
-        return value == null ? "" : value;
     }
 }

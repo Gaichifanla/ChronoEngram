@@ -4,14 +4,8 @@ import com.jinjin.memory.domain.EventRelationType;
 import com.jinjin.memory.domain.MemoryEventRelation;
 import com.jinjin.memory.infrastructure.util.Json;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.ArrayList;
 import java.util.List;
 
 public class JsonlMemoryTimelineRepository implements MemoryTimelineRepository {
@@ -23,38 +17,18 @@ public class JsonlMemoryTimelineRepository implements MemoryTimelineRepository {
 
     @Override
     public List<MemoryEventRelation> loadRelations() throws IOException {
-        if (!Files.exists(relationsFile)) {
-            return List.of();
-        }
-        List<MemoryEventRelation> relations = new ArrayList<>();
-        try (BufferedReader reader = Files.newBufferedReader(relationsFile, StandardCharsets.UTF_8)) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (!line.isBlank()) {
-                    relations.add(fromJson(line));
-                }
-            }
-        }
-        return relations;
+        return JsonlFileStore.readLines(relationsFile, this::fromJson);
     }
 
     @Override
     public void append(MemoryEventRelation relation) throws IOException {
-        ensureParent();
-        Files.writeString(relationsFile, toJson(relation) + System.lineSeparator(), StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        JsonlFileStore.appendLine(relationsFile, toJson(relation));
     }
 
     @Override
     public void replaceAll(List<MemoryEventRelation> relations) throws IOException {
-        ensureParent();
-        try (BufferedWriter writer = Files.newBufferedWriter(relationsFile, StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
-            for (MemoryEventRelation relation : relations) {
-                writer.write(toJson(relation));
-                writer.newLine();
-            }
-        }
+        List<String> lines = relations == null ? List.of() : relations.stream().map(this::toJson).toList();
+        JsonlFileStore.writeLines(relationsFile, lines);
     }
 
     private String toJson(MemoryEventRelation relation) {
@@ -76,9 +50,5 @@ public class JsonlMemoryTimelineRepository implements MemoryTimelineRepository {
                 EventRelationType.valueOf(Json.readString(json, "type")),
                 Json.readDouble(json, "confidence", 1.0)
         );
-    }
-
-    private void ensureParent() throws IOException {
-        Files.createDirectories(relationsFile.getParent());
     }
 }

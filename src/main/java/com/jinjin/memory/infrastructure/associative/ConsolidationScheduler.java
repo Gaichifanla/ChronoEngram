@@ -68,7 +68,7 @@ public final class ConsolidationScheduler implements AutoCloseable {
         List<AssociativeConsolidator> consolidators = provider.activeConsolidators();
         List<ConsolidationReport> reports = new ArrayList<>(consolidators.size());
         for (AssociativeConsolidator consolidator : consolidators) {
-            ConsolidationReport report = consolidator.consolidate(major);
+            ConsolidationReport report = consolidator.consolidateSmart(major);
             reports.add(report);
             if (report.scannedEvents() > 0 || report.major()) {
                 LOGGER.info(report.summary());
