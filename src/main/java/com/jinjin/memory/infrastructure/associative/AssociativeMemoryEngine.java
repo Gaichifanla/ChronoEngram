@@ -298,7 +298,19 @@ public class AssociativeMemoryEngine {
             RecallMode mode,
             Set<String> relationKinds
     ) throws IOException {
-        if (query == null || query.isBlank() || limit <= 0) {
+        return recallCandidates(query, List.of(), limit, mode, relationKinds);
+    }
+
+    public List<AssociativeCandidate> recallCandidates(
+            String query,
+            List<String> explicitEntities,
+            int limit,
+            RecallMode mode,
+            Set<String> relationKinds
+    ) throws IOException {
+        boolean hasQuery = query != null && !query.isBlank();
+        boolean hasEntities = explicitEntities != null && !explicitEntities.isEmpty();
+        if ((!hasQuery && !hasEntities) || limit <= 0) {
             return List.of();
         }
         long totalDocs = repository.countEngrams();
@@ -307,32 +319,70 @@ public class AssociativeMemoryEngine {
         }
         RecallMode effectiveMode = mode == null ? RecallMode.FAST : mode;
 
-        List<String> queryTerms = encoder.extractQueryTerms(query);
-        String normalizedCue = TextNormalizer.normalize(query);
-        List<MemoryUnit> candidateUnits = repository.searchUnitsByCue(normalizedCue, queryTerms, 36);
-        if (candidateUnits.isEmpty()) {
+        LinkedHashSet<String> queryTerms = new LinkedHashSet<>();
+        if (hasQuery) {
+            queryTerms.addAll(encoder.extractQueryTerms(query));
+        }
+        Set<String> explicitNormLabels = new LinkedHashSet<>();
+        if (hasEntities) {
+            for (String entity : explicitEntities) {
+                String norm = TextNormalizer.normalize(entity);
+                if (norm.length() >= 2) {
+                    explicitNormLabels.add(norm);
+                    queryTerms.add(norm);
+                }
+            }
+        }
+
+        String effectiveQuery = hasQuery ? query : String.join(" ", explicitEntities);
+        String normalizedCue = TextNormalizer.normalize(effectiveQuery);
+
+        Map<String, MemoryUnit> unitsByNorm = new LinkedHashMap<>();
+        Map<String, MemoryUnit> knownUnitsById = new HashMap<>();
+        if (!explicitNormLabels.isEmpty()) {
+            for (MemoryUnit unit : repository.findUnitsByNormalizedLabels(explicitNormLabels)) {
+                unitsByNorm.put(TextNormalizer.normalize(unit.label()), unit);
+                knownUnitsById.put(unit.id(), unit);
+            }
+        }
+        for (MemoryUnit unit : repository.searchUnitsByCue(normalizedCue, queryTerms, 36)) {
+            unitsByNorm.putIfAbsent(TextNormalizer.normalize(unit.label()), unit);
+            knownUnitsById.putIfAbsent(unit.id(), unit);
+        }
+        if (unitsByNorm.isEmpty()) {
             return List.of();
         }
 
-        Map<String, MemoryUnit> unitsByNorm = new HashMap<>();
-        Map<String, MemoryUnit> knownUnitsById = new HashMap<>();
-        for (MemoryUnit unit : candidateUnits) {
-            unitsByNorm.put(TextNormalizer.normalize(unit.label()), unit);
-            knownUnitsById.put(unit.id(), unit);
-        }
-
-        List<EncodedUnit> scoredSeeds = encoder.scoreSeedUnits(query, candidateUnits);
+        List<MemoryUnit> candidateUnits = List.copyOf(unitsByNorm.values());
         Map<String, Double> activations = new LinkedHashMap<>();
         List<String> seedLabels = new ArrayList<>();
-        for (EncodedUnit seed : scoredSeeds) {
-            MemoryUnit unit = unitsByNorm.get(TextNormalizer.normalize(seed.label()));
+
+        // 1. Inject explicit caller-specified multi-entity seeds at high priority
+        for (String norm : explicitNormLabels) {
+            MemoryUnit unit = unitsByNorm.get(norm);
             if (unit == null) {
                 continue;
             }
-            double initAct = seed.strength() * idfRarity(unit.occurrenceCount(), totalDocs);
+            double initAct = 1.10 * idfRarity(unit.occurrenceCount(), totalDocs);
             if (initAct >= 0.02) {
                 activations.merge(unit.id(), initAct, Math::max);
                 seedLabels.add(unit.label());
+            }
+        }
+
+        // 2. Inject natural-language cue seeds
+        if (hasQuery) {
+            List<EncodedUnit> scoredSeeds = encoder.scoreSeedUnits(query, candidateUnits);
+            for (EncodedUnit seed : scoredSeeds) {
+                MemoryUnit unit = unitsByNorm.get(TextNormalizer.normalize(seed.label()));
+                if (unit == null) {
+                    continue;
+                }
+                double initAct = seed.strength() * idfRarity(unit.occurrenceCount(), totalDocs);
+                if (initAct >= 0.02) {
+                    activations.merge(unit.id(), initAct, Math::max);
+                    seedLabels.add(unit.label());
+                }
             }
         }
         if (activations.isEmpty()) {

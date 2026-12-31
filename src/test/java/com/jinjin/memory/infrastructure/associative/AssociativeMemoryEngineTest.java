@@ -168,6 +168,94 @@ class AssociativeMemoryEngineTest {
         assertEquals(List.of("张伟", "星云引擎"), pack.selectedMemories().getFirst().recallPath());
     }
 
+    @Test
+    void queryPrimitivesSupportRelationKindsMultiEntityCuesTagsAndEventTypes(@TempDir Path tempDir) throws IOException {
+        JsonlMemoryRepository memoryRepo = new JsonlMemoryRepository(tempDir.resolve("memories.jsonl"));
+        com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository timelineRepo =
+                new com.jinjin.memory.infrastructure.persistence.JsonlMemoryTimelineRepository(tempDir.resolve("timeline"));
+        JsonlAssociativeMemoryRepository assocRepo = new JsonlAssociativeMemoryRepository(tempDir.resolve("associative"));
+        AssociativeMemoryEngine engine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
+        AssociativeConsolidator consolidator = new AssociativeConsolidator(
+                "prim-ns", memoryRepo, timelineRepo, assocRepo, engine
+        );
+
+        Instant t1 = Instant.parse("2026-12-20T01:00:00Z");
+        Instant t2 = Instant.parse("2026-12-21T02:00:00Z");
+        Instant t3 = Instant.parse("2026-12-22T03:00:00Z");
+
+        MemoryEvent e1 = taggedEvent("e1", "release-plan", EventType.OBSERVATION,
+                "原计划周三凌晨完成灰度流量切分。", List.of("灰度流量"), List.of("发布"), t1);
+        MemoryEvent e2 = taggedEvent("e2", "incident-override", EventType.CORRECTION,
+                "紧急回滚并锁定 Redis 连接数上限。", List.of("紧急回滚", "Redis"), List.of("故障"), t2);
+        MemoryEvent e3 = taggedEvent("e3", "cache-tune", EventType.OBSERVATION,
+                "Redis 集群调整了淘汰策略为 allkeys-lru。", List.of("Redis", "淘汰策略"), List.of("调优"), t3);
+
+        for (MemoryEvent e : List.of(e1, e2, e3)) {
+            memoryRepo.append(e);
+            engine.learn(e);
+        }
+        // Explicitly link e1 -> e2 via CORRECTION relation (no shared CO_OCCUR units!)
+        timelineRepo.append(new com.jinjin.memory.domain.MemoryEventRelation(
+                "rel-c1", "release-plan", "e1", "e2", com.jinjin.memory.domain.EventRelationType.CORRECTS, 0.95
+        ));
+        consolidator.consolidateMinor();
+
+        HybridRecallPipeline pipeline = new HybridRecallPipeline(
+                List.of(
+                        new AssociativeRetriever(engine, memoryRepo),
+                        new InMemoryLexicalRetriever(memoryRepo, new SearchEngine())
+                ),
+                topics -> Map.of(),
+                new ContextPackSelector()
+        );
+
+        // 1. Perspective filter: CO_OCCUR only cannot jump across the CORRECTION-only bridge from e1 to e2
+        ContextPack coOccurOnly = pipeline.execute(
+                RecallRequest.builder()
+                        .cue("灰度流量")
+                        .mode(com.jinjin.memory.domain.RecallMode.FAST)
+                        .relationKinds(List.of(com.jinjin.memory.domain.Synapse.RELATION_CO_OCCUR))
+                        .build(),
+                Optional.empty()
+        );
+        assertEquals(List.of("e1"), coOccurOnly.selectedMemories().stream().map(m -> m.eventId()).toList());
+
+        // 2. Perspective filter: CORRECTION enables jumping e1 -> e2
+        ContextPack correctionPerspective = pipeline.execute(
+                RecallRequest.builder()
+                        .cue("灰度流量")
+                        .mode(com.jinjin.memory.domain.RecallMode.FAST)
+                        .relationKinds(List.of(com.jinjin.memory.domain.Synapse.RELATION_CORRECTION))
+                        .build(),
+                Optional.empty()
+        );
+        List<String> correctionIds = correctionPerspective.selectedMemories().stream().map(m -> m.eventId()).toList();
+        assertTrue(correctionIds.contains("e2"), "CORRECTION perspective should reach e2 from e1");
+
+        // 3. Entity-only multi-cue query (blank natural-language cue) + tag filter
+        ContextPack entityAndTag = pipeline.execute(
+                RecallRequest.builder()
+                        .cue("")
+                        .entityCues(List.of("Redis"))
+                        .requiredTags(List.of("故障"))
+                        .mode(com.jinjin.memory.domain.RecallMode.FAST)
+                        .build(),
+                Optional.empty()
+        );
+        assertEquals(List.of("e2"), entityAndTag.selectedMemories().stream().map(m -> m.eventId()).toList());
+
+        // 4. EventType hard filter: only CORRECTION
+        ContextPack correctionOnly = pipeline.execute(
+                RecallRequest.builder()
+                        .entityCues(List.of("Redis"))
+                        .eventTypes(List.of(EventType.CORRECTION))
+                        .mode(com.jinjin.memory.domain.RecallMode.DEEP)
+                        .build(),
+                Optional.empty()
+        );
+        assertEquals(List.of("e2"), correctionOnly.selectedMemories().stream().map(m -> m.eventId()).toList());
+    }
+
     private static MemoryEvent event(
             String id,
             String topic,
@@ -176,8 +264,20 @@ class AssociativeMemoryEngineTest {
             List<String> entities,
             Instant learnedAt
     ) {
+        return taggedEvent(id, topic, type, content, entities, List.of(), learnedAt);
+    }
+
+    private static MemoryEvent taggedEvent(
+            String id,
+            String topic,
+            EventType type,
+            String content,
+            List<String> entities,
+            List<String> tags,
+            Instant learnedAt
+    ) {
         return new MemoryEvent(
-                id, topic, type, content, content, List.of(), entities, "", "", "",
+                id, topic, type, content, content, tags, entities, "", "", "",
                 List.of(), TemporalRange.point(learnedAt, TemporalPrecision.EXACT, "", 0.9),
                 learnedAt, "user", 0.9, false
         );

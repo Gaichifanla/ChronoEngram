@@ -29,12 +29,13 @@ public final class InMemoryLexicalRetriever implements CandidateRetriever {
 
     @Override
     public List<RetrievedCandidate> retrieve(RecallContext context) throws IOException {
-        if (context.request().cue().isBlank()) {
+        String cue = context.request().effectiveCue();
+        if (cue.isBlank()) {
             return List.of();
         }
         List<MemoryEvent> active = repository.load().stream().filter(event -> !event.deleted()).toList();
         return searchEngine.search(
-                        context.request().cue(),
+                        cue,
                         active,
                         context.candidateLimit(),
                         context.understanding()

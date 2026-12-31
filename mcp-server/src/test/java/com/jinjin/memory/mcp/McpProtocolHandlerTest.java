@@ -131,7 +131,52 @@ class McpProtocolHandlerTest {
         assertEquals(2, body.path("entities").size());
     }
 
+    @Test
+    void forwardsRecallPrimitivesAndReturnsRecallPathOnMemoryRecall() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<RecallRequest> captured = new java.util.concurrent.atomic.AtomicReference<>();
+        MemoryEngine engine = stubEngine(captured);
+        McpProtocolHandler handler = new McpProtocolHandler(
+                new McpToolRegistry().register(new MemoryRecallTool(engine)), mapper
+        );
+
+        String callResp = handler.handleMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+                        + "\"params\":{\"name\":\"memory_recall\",\"arguments\":{"
+                        + "\"mode\":\"DEEP\","
+                        + "\"relation_kinds\":[\"TEMPORAL\",\"CORRECTION\"],"
+                        + "\"entities\":[\"订单服务\",\"Redis\"],"
+                        + "\"tags\":[\"故障\"],"
+                        + "\"event_types\":[\"CORRECTION\"],"
+                        + "\"min_confidence\":0.75}}}"
+        ).orElseThrow();
+
+        JsonNode root = mapper.readTree(callResp);
+        assertFalse(root.path("result").path("isError").asBoolean());
+        RecallRequest req = captured.get();
+        assertNotNull(req);
+        assertEquals(com.jinjin.memory.domain.RecallMode.DEEP, req.mode());
+        assertEquals(java.util.Set.of("TEMPORAL", "CORRECTION"), req.relationKinds());
+        assertEquals(List.of("订单服务", "Redis"), req.entityCues());
+        assertEquals(java.util.Set.of("故障"), req.requiredTags());
+        assertEquals(java.util.Set.of(EventType.CORRECTION), req.eventTypes());
+        assertEquals(0.75, req.minConfidence(), 1e-6);
+
+        JsonNode pack = mapper.readTree(root.path("result").path("content").get(0).path("text").asText());
+        assertEquals("张三离职", pack.path("selectedMemories").get(0).path("recallPath").get(0).asText());
+
+        // Invalid mode must be rejected cleanly
+        String invalidModeResp = handler.handleMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\","
+                        + "\"params\":{\"name\":\"memory_recall\",\"arguments\":{\"cue\":\"test\",\"mode\":\"TURBO\"}}}"
+        ).orElseThrow();
+        assertTrue(mapper.readTree(invalidModeResp).path("result").path("isError").asBoolean());
+    }
+
     private static MemoryEngine stubEngine() {
+        return stubEngine(new java.util.concurrent.atomic.AtomicReference<>());
+    }
+
+    private static MemoryEngine stubEngine(java.util.concurrent.atomic.AtomicReference<RecallRequest> capturedRecall) {
         return new MemoryEngine() {
             @Override
             public MemoryEvent add(AddMemoryRequest request) {
@@ -146,6 +191,7 @@ class McpProtocolHandlerTest {
 
             @Override
             public ContextPack selectContext(RecallRequest request) {
+                capturedRecall.set(request);
                 Instant now = Instant.parse("2026-11-29T10:00:00Z");
                 SelectedMemory item = new SelectedMemory(
                         "e2", "张三离职", EventType.CORRECTION,
@@ -154,7 +200,7 @@ class McpProtocolHandlerTest {
                         now, "user", 91.5, 1.0, "时间轴最新更正置顶", List.of("张三离职"),
                         "", "", 48
                 );
-                return new ContextPack(request.cue(), List.of(item), 48, request.maxTokens(), false, false);
+                return new ContextPack(request.effectiveCue(), List.of(item), 48, request.maxTokens(), false, false);
             }
 
             @Override public List<TimelineEntry> timeline(String topic) { return List.of(); }

@@ -50,7 +50,16 @@ export const memoryApi = {
 
   recall(
     ns: string,
-    payload: { cue: string; topK: number; maxTokens: number }
+    payload: {
+      cue?: string;
+      topK: number;
+      maxTokens: number;
+      mode?: 'AUTO' | 'FAST' | 'DEEP';
+      relationKinds?: string[];
+      entities?: string[];
+      tags?: string[];
+      eventTypes?: string[];
+    }
   ): Promise<ContextPackResponse> {
     return requestJson(`/api/recall?ns=${encodeURIComponent(ns)}`, {
       method: 'POST',

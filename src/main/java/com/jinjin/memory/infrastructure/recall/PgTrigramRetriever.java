@@ -29,7 +29,7 @@ public final class PgTrigramRetriever implements CandidateRetriever {
 
     @Override
     public List<RetrievedCandidate> retrieve(RecallContext context) throws IOException {
-        String cue = context.request().cue();
+        String cue = context.request().effectiveCue();
         if (cue.isBlank()) {
             return List.of();
         }

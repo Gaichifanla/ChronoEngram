@@ -191,21 +191,67 @@ public final class MemoryHttpHandler {
 
     private void handleRecall(HttpExchange exchange, MemoryEngine engine) throws IOException {
         RecallPayload payload = mapper.readValue(exchange.getRequestBody(), RecallPayload.class);
-        if (payload == null || payload.cue() == null || payload.cue().isBlank()) {
-            throw new IllegalArgumentException("请输入召回线索");
+        if (payload == null) {
+            throw new IllegalArgumentException("请求体不能为空");
+        }
+        boolean hasCue = payload.cue() != null && !payload.cue().isBlank();
+        boolean hasEntities = payload.entities() != null && payload.entities().stream().anyMatch(e -> e != null && !e.isBlank());
+        boolean hasTime = (payload.occurredFrom() != null && !payload.occurredFrom().isBlank())
+                || (payload.occurredTo() != null && !payload.occurredTo().isBlank());
+        if (!hasCue && !hasEntities && !hasTime) {
+            throw new IllegalArgumentException("请至少提供召回线索（cue）、实体线索（entities）或时间范围");
         }
         int topK = payload.topK() == null ? RecallRequest.DEFAULT_TOP_K : payload.topK();
         int maxTokens = payload.maxTokens() == null ? RecallRequest.DEFAULT_MAX_TOKENS : payload.maxTokens();
-        ContextPack pack = engine.selectContext(RecallRequest.of(payload.cue(), topK, maxTokens));
+        RecallRequest recallRequest = RecallRequest.builder()
+                .cue(payload.cue())
+                .topK(topK)
+                .maxTokens(maxTokens)
+                .mode(com.jinjin.memory.domain.RecallMode.parse(payload.mode()))
+                .relationKinds(payload.relationKinds())
+                .entityCues(payload.entities())
+                .requiredTags(payload.tags())
+                .eventTypes(parseEventTypes(payload.eventTypes()))
+                .occurredFrom(parseOptionalInstant(payload.occurredFrom(), "occurredFrom"))
+                .occurredTo(parseOptionalInstant(payload.occurredTo(), "occurredTo"))
+                .sourceFilter(payload.source())
+                .minConfidence(payload.minConfidence() == null ? 0.0 : payload.minConfidence())
+                .build();
+
+        ContextPack pack = engine.selectContext(recallRequest);
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("cue", pack.cue());
+        body.put("mode", recallRequest.mode().name());
         body.put("abstained", pack.abstained());
         body.put("truncated", pack.truncated());
         body.put("totalEstimatedTokens", pack.totalEstimatedTokens());
         body.put("maxTokens", pack.maxTokens());
         body.put("selectedMemories", pack.selectedMemories().stream().map(MemoryHttpHandler::toSelectedDto).toList());
         sendJson(exchange, 200, body);
+    }
+
+    private static Set<EventType> parseEventTypes(List<String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Set.of();
+        }
+        Set<EventType> parsed = new java.util.LinkedHashSet<>();
+        for (String item : raw) {
+            if (item == null || item.isBlank()) continue;
+            parsed.add(EventType.valueOf(item.trim().toUpperCase(Locale.ROOT)));
+        }
+        return parsed;
+    }
+
+    private static java.time.Instant parseOptionalInstant(String raw, String field) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return java.time.Instant.parse(raw.trim());
+        } catch (java.time.format.DateTimeParseException e) {
+            throw new IllegalArgumentException("无效的 ISO-8601 时间参数 " + field + ": " + raw, e);
+        }
     }
 
     private void handleTimeline(HttpExchange exchange, MemoryEngine engine, String topic) throws IOException {
@@ -383,6 +429,7 @@ public final class MemoryHttpHandler {
         map.put("score", m.score());
         map.put("confidence", m.confidence());
         map.put("matchReason", m.matchReason());
+        map.put("recallPath", m.recallPath());
         map.put("estimatedTokens", m.estimatedTokens());
         map.put("superseded", m.isSuperseded());
         map.put("supersededByEventId", m.supersededByEventId());
@@ -446,7 +493,20 @@ public final class MemoryHttpHandler {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    public record RecallPayload(String cue, Integer topK, Integer maxTokens) {
+    public record RecallPayload(
+            String cue,
+            Integer topK,
+            Integer maxTokens,
+            String mode,
+            List<String> relationKinds,
+            List<String> entities,
+            List<String> tags,
+            List<String> eventTypes,
+            String occurredFrom,
+            String occurredTo,
+            String source,
+            Double minConfidence
+    ) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -499,9 +559,16 @@ public final class MemoryHttpHandler {
                         saved.displayOccurredTime(), saved.displayLearnedTime(), saved.content());
             }
             case "search", "s", "pack", "p", "recall", "r" -> {
-                if (arg.isBlank()) throw new IllegalArgumentException("用法: " + cmd + " <查询线索> [--k 5] [--tokens 800]");
+                if (arg.isBlank()) {
+                    throw new IllegalArgumentException("用法: " + cmd + " <线索> [--k 5] [--tokens 800] [--mode fast|deep] [--rel CO_OCCUR,TEMPORAL] [--entity E1,E2] [--tag T1] [--type CORRECTION]");
+                }
                 int topK = RecallRequest.DEFAULT_TOP_K;
                 int maxTokens = RecallRequest.DEFAULT_MAX_TOKENS;
+                com.jinjin.memory.domain.RecallMode mode = com.jinjin.memory.domain.RecallMode.AUTO;
+                Set<String> relationKinds = new java.util.LinkedHashSet<>();
+                List<String> entityCues = new ArrayList<>();
+                Set<String> requiredTags = new java.util.LinkedHashSet<>();
+                Set<EventType> eventTypes = new java.util.LinkedHashSet<>();
                 List<String> cueParts = new ArrayList<>();
                 String[] parts = arg.split("\\s+");
                 for (int i = 0; i < parts.length; i++) {
@@ -509,21 +576,46 @@ public final class MemoryHttpHandler {
                         topK = parseInt(parts[++i], topK);
                     } else if ("--tokens".equals(parts[i]) && i + 1 < parts.length) {
                         maxTokens = parseInt(parts[++i], maxTokens);
+                    } else if ("--mode".equals(parts[i]) && i + 1 < parts.length) {
+                        mode = com.jinjin.memory.domain.RecallMode.parse(parts[++i]);
+                    } else if (("--rel".equals(parts[i]) || "--relation".equals(parts[i])) && i + 1 < parts.length) {
+                        for (String p : parts[++i].split(",")) if (!p.isBlank()) relationKinds.add(p.trim());
+                    } else if (("--entity".equals(parts[i]) || "--entities".equals(parts[i])) && i + 1 < parts.length) {
+                        for (String p : parts[++i].split(",")) if (!p.isBlank()) entityCues.add(p.trim());
+                    } else if (("--tag".equals(parts[i]) || "--tags".equals(parts[i])) && i + 1 < parts.length) {
+                        for (String p : parts[++i].split(",")) if (!p.isBlank()) requiredTags.add(p.trim());
+                    } else if (("--type".equals(parts[i]) || "--types".equals(parts[i])) && i + 1 < parts.length) {
+                        for (String p : parts[++i].split(",")) {
+                            if (!p.isBlank()) eventTypes.add(EventType.valueOf(p.trim().toUpperCase(Locale.ROOT)));
+                        }
                     } else {
                         cueParts.add(parts[i]);
                     }
                 }
-                ContextPack pack = engine.selectContext(RecallRequest.of(String.join(" ", cueParts), topK, maxTokens));
+                RecallRequest req = RecallRequest.builder()
+                        .cue(String.join(" ", cueParts))
+                        .topK(topK)
+                        .maxTokens(maxTokens)
+                        .mode(mode)
+                        .relationKinds(relationKinds)
+                        .entityCues(entityCues)
+                        .requiredTags(requiredTags)
+                        .eventTypes(eventTypes)
+                        .build();
+                ContextPack pack = engine.selectContext(req);
                 if (pack.abstained() || pack.selectedMemories().isEmpty()) {
                     yield "证据不足，已拒绝召回（abstained=true, 0 tokens）。";
                 }
                 StringBuilder sb = new StringBuilder();
-                sb.append(String.format("ContextPack: 选中 %d 条 | %d/%d tokens | truncated=%s%n",
-                        pack.selectedMemories().size(), pack.totalEstimatedTokens(), pack.maxTokens(), pack.truncated()));
+                sb.append(String.format("ContextPack: 选中 %d 条 | mode=%s | %d/%d tokens | truncated=%s%n",
+                        pack.selectedMemories().size(), req.mode(), pack.totalEstimatedTokens(), pack.maxTokens(), pack.truncated()));
                 for (int i = 0; i < pack.selectedMemories().size(); i++) {
                     SelectedMemory m = pack.selectedMemories().get(i);
                     sb.append(String.format("%n%d. [%s] (%s) score=%.2f ~%dt%n   %s%n   理由: %s",
                             i + 1, m.eventId(), m.eventType(), m.score(), m.estimatedTokens(), m.originalContent(), m.matchReason()));
+                    if (!m.recallPath().isEmpty()) {
+                        sb.append(String.format("%n   路径: %s", String.join(" -> ", m.recallPath())));
+                    }
                     if (m.isSuperseded()) {
                         sb.append(String.format("%n   ⚠ 已被后续更正 [%s]: %s", m.supersededByEventId(), m.latestCorrectionContent()));
                     }
@@ -569,12 +661,12 @@ public final class MemoryHttpHandler {
             }
             case "help" -> """
                     支持语句（支持多行批量执行，# 或 -- 开头为注释）：
-                      add <内容>                     写入一条记忆事件
-                      search <线索> [--k 5]          ContextPack 召回（同 pack / recall）
-                      timeline <主题>                查看同主题演进时间轴
-                      recent [数量]                  查看最近记忆（默认 10 条）
-                      delete <ID前缀>                软删除一条记忆（同 forget）
-                      stats                          查看当前库统计
+                      add <内容>                                     写入一条记忆事件
+                      search <线索> [--k 5] [--mode fast|deep]       ContextPack 召回（支持 --rel/--entity/--tag/--type）
+                      timeline <主题>                                查看同主题演进时间轴
+                      recent [数量]                                  查看最近记忆（默认 10 条）
+                      delete <ID前缀>                                软删除一条记忆（同 forget）
+                      stats                                          查看当前库统计
                     """.trim();
             default -> throw new IllegalArgumentException("未知语句: " + cmd + "（输入 help 查看支持的命令）");
         };

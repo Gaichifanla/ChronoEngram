@@ -1,9 +1,10 @@
 package com.jinjin.memory.infrastructure.recall;
 
 import com.jinjin.memory.domain.MemoryEvent;
+import com.jinjin.memory.domain.RecallMode;
+import com.jinjin.memory.domain.RecallRequest;
 import com.jinjin.memory.infrastructure.associative.AssociativeMemoryEngine;
 import com.jinjin.memory.infrastructure.associative.AssociativeMemoryEngine.AssociativeCandidate;
-import com.jinjin.memory.infrastructure.associative.AssociativeMemoryEngine.RecallMode;
 import com.jinjin.memory.infrastructure.persistence.MemoryRepository;
 
 import java.io.IOException;
@@ -11,10 +12,11 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Primary sparse associative retriever backed by database-native inverted postings and directed spreading.
- * Runs FAST mode (2 hops) first and automatically escalates to DEEP mode (3 hops) when candidate count is thin.
+ * Respects caller-specified RecallMode (AUTO / FAST / DEEP), relationKinds perspectives, and multi-entity cues.
  */
 public final class AssociativeRetriever implements CandidateRetriever {
     private final AssociativeMemoryEngine associativeEngine;
@@ -37,22 +39,33 @@ public final class AssociativeRetriever implements CandidateRetriever {
 
     @Override
     public List<RetrievedCandidate> retrieve(RecallContext context) throws IOException {
-        String cue = context.request().cue();
-        if (cue.isBlank()) {
+        RecallRequest request = context.request();
+        if (!request.hasCueOrEntities()) {
             return List.of();
         }
+        String cue = request.cue();
+        List<String> entityCues = request.entityCues();
+        Set<String> relationKinds = request.relationKinds();
         int limit = context.candidateLimit();
-        List<AssociativeCandidate> fastHits = associativeEngine.recallCandidates(cue, limit, RecallMode.FAST);
-        Map<String, AssociativeCandidate> merged = new LinkedHashMap<>();
-        for (AssociativeCandidate hit : fastHits) {
-            merged.put(hit.eventId(), hit);
-        }
+        RecallMode mode = request.mode();
 
-        // Escalate to DEEP 3-hop exploration when fast mode finds fewer than topK candidates
-        if (merged.size() < context.request().topK()) {
-            List<AssociativeCandidate> deepHits = associativeEngine.recallCandidates(cue, limit, RecallMode.DEEP);
-            for (AssociativeCandidate hit : deepHits) {
-                merged.putIfAbsent(hit.eventId(), hit);
+        Map<String, AssociativeCandidate> merged = new LinkedHashMap<>();
+        if (mode == RecallMode.DEEP) {
+            for (AssociativeCandidate hit : associativeEngine.recallCandidates(
+                    cue, entityCues, limit, AssociativeMemoryEngine.RecallMode.DEEP, relationKinds)) {
+                merged.put(hit.eventId(), hit);
+            }
+        } else {
+            for (AssociativeCandidate hit : associativeEngine.recallCandidates(
+                    cue, entityCues, limit, AssociativeMemoryEngine.RecallMode.FAST, relationKinds)) {
+                merged.put(hit.eventId(), hit);
+            }
+            // Only escalate to DEEP 3-hop exploration when mode is AUTO and fast results are thin
+            if (mode == RecallMode.AUTO && merged.size() < request.topK()) {
+                for (AssociativeCandidate hit : associativeEngine.recallCandidates(
+                        cue, entityCues, limit, AssociativeMemoryEngine.RecallMode.DEEP, relationKinds)) {
+                    merged.putIfAbsent(hit.eventId(), hit);
+                }
             }
         }
 

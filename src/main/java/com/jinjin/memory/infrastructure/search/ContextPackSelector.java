@@ -70,12 +70,13 @@ public class ContextPackSelector {
             List<MemoryEvent> temporalRanked,
             Map<String, List<MemoryEvent>> topicTimelines
     ) {
-        if (request == null || (request.cue().isBlank() && !request.hasTemporalFilter())) {
-            return ContextPack.empty(request == null ? "" : request.cue(),
+        if (request == null || (!request.hasCueOrEntities() && !request.hasTemporalFilter())) {
+            return ContextPack.empty(request == null ? "" : request.effectiveCue(),
                     request == null ? RecallRequest.DEFAULT_MAX_TOKENS : request.maxTokens());
         }
 
-        SearchQueryProfile profile = SearchQueryProfile.of(request.cue());
+        String effectiveCue = request.effectiveCue();
+        SearchQueryProfile profile = SearchQueryProfile.of(effectiveCue);
         Map<String, CandidateAccumulator> pool = new LinkedHashMap<>();
 
         // 1. Primary dominant channel: Sparse Associative Spreading Recall
@@ -139,15 +140,15 @@ public class ContextPackSelector {
         }
 
         if (pool.isEmpty()) {
-            return ContextPack.empty(request.cue(), request.maxTokens());
+            return ContextPack.empty(effectiveCue, request.maxTokens());
         }
 
         // 5. Lexical profile scoring + abstention gate (associative spreading enables verified multi-hop recall)
         Map<String, CandidateAccumulator> evidenced = new LinkedHashMap<>();
         for (CandidateAccumulator acc : pool.values()) {
             List<String> lexicalReasons = new ArrayList<>();
-            double lexicalScore = request.cue().isBlank() ? 0.0 : profile.lexicalScore(acc.event, lexicalReasons);
-            boolean hasEvidence = request.cue().isBlank()
+            double lexicalScore = effectiveCue.isBlank() ? 0.0 : profile.lexicalScore(acc.event, lexicalReasons);
+            boolean hasEvidence = effectiveCue.isBlank()
                     ? acc.temporalMatched
                     : (acc.associativeScore >= STRONG_ASSOCIATIVE_EVIDENCE
                     || profile.hasSufficientEvidence(acc.event)
@@ -165,7 +166,7 @@ public class ContextPackSelector {
         }
 
         if (evidenced.isEmpty()) {
-            return ContextPack.empty(request.cue(), request.maxTokens());
+            return ContextPack.empty(effectiveCue, request.maxTokens());
         }
 
         // 6. Correction-aware timeline enrichment
@@ -225,9 +226,9 @@ public class ContextPackSelector {
         }
 
         if (selected.isEmpty()) {
-            return ContextPack.empty(request.cue(), request.maxTokens());
+            return ContextPack.empty(effectiveCue, request.maxTokens());
         }
-        return new ContextPack(request.cue(), List.copyOf(selected), totalTokens, request.maxTokens(), truncated, false);
+        return new ContextPack(effectiveCue, List.copyOf(selected), totalTokens, request.maxTokens(), truncated, false);
     }
 
     private void applyTimelineCorrections(
@@ -297,6 +298,12 @@ public class ContextPackSelector {
         if (!request.sourceFilter().isBlank() && !request.sourceFilter().equalsIgnoreCase(event.source())) {
             return false;
         }
+        if (!request.eventTypes().isEmpty() && !request.eventTypes().contains(event.eventType())) {
+            return false;
+        }
+        if (!request.requiredTags().isEmpty() && !matchesAnyTag(event.tags(), request.requiredTags())) {
+            return false;
+        }
         if (request.occurredFrom() != null && event.occurredTime().end().isBefore(request.occurredFrom())) {
             return false;
         }
@@ -304,6 +311,25 @@ public class ContextPackSelector {
             return false;
         }
         return true;
+    }
+
+    private static boolean matchesAnyTag(List<String> eventTags, Set<String> requiredTags) {
+        if (eventTags == null || eventTags.isEmpty()) {
+            return false;
+        }
+        Set<String> normalizedEventTags = new HashSet<>();
+        for (String tag : eventTags) {
+            String norm = TextNormalizer.normalize(tag);
+            if (!norm.isBlank()) {
+                normalizedEventTags.add(norm);
+            }
+        }
+        for (String required : requiredTags) {
+            if (normalizedEventTags.contains(TextNormalizer.normalize(required))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static List<String> buildRecallPath(CandidateAccumulator acc) {

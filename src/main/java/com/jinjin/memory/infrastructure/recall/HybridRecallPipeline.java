@@ -36,8 +36,8 @@ public final class HybridRecallPipeline {
     }
 
     public ContextPack execute(RecallRequest request, Optional<SemanticUnderstanding> understanding) throws IOException {
-        if (request == null || (request.cue().isBlank() && !request.hasTemporalFilter())) {
-            return ContextPack.empty(request == null ? "" : request.cue(),
+        if (request == null || (!request.hasCueOrEntities() && !request.hasTemporalFilter())) {
+            return ContextPack.empty(request == null ? "" : request.effectiveCue(),
                     request == null ? RecallRequest.DEFAULT_MAX_TOKENS : request.maxTokens());
         }
 

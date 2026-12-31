@@ -1,4 +1,4 @@
-export type MemoryEventType = 'OBSERVATION' | 'CONFIRMATION' | 'CORRECTION' | 'UPDATE' | 'RECALL';
+export type MemoryEventType = 'OBSERVATION' | 'ACTION' | 'CONFIRMATION' | 'CORRECTION' | 'UPDATE' | 'RECALL';
 
 export interface NamespaceSummary {
   name: string;
@@ -99,6 +99,7 @@ export interface SelectedMemoryDto {
   score: number;
   confidence: number;
   matchReason: string;
+  recallPath?: string[];
   estimatedTokens: number;
   superseded: boolean;
   supersededByEventId: string;
@@ -107,6 +108,7 @@ export interface SelectedMemoryDto {
 
 export interface ContextPackResponse {
   cue: string;
+  mode?: string;
   abstained: boolean;
   truncated: boolean;
   totalEstimatedTokens: number;

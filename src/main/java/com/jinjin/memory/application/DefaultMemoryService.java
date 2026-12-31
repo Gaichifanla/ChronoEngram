@@ -473,9 +473,10 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
 
     @Override
     public ContextPack selectContext(RecallRequest request) throws IOException {
-        Optional<SemanticUnderstanding> understanding = (request == null || request.cue().isBlank())
+        String effectiveCue = request == null ? "" : request.effectiveCue();
+        Optional<SemanticUnderstanding> understanding = effectiveCue.isBlank()
                 ? Optional.empty()
-                : semanticClient.flatMap(client -> client.understand(request.cue(), Math.max(request.topK() * 6, 30)));
+                : semanticClient.flatMap(client -> client.understand(effectiveCue, Math.max(request.topK() * 6, 30)));
         return recallPipeline.execute(request, understanding);
     }
 
