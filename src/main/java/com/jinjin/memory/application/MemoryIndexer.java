@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -31,7 +32,16 @@ public class MemoryIndexer {
     }
 
     public void index(MemoryEvent record) throws IOException {
+        if (record == null) {
+            return;
+        }
         index(List.of(record));
+    }
+
+    public void forgetEvent(String eventId) throws IOException {
+        synchronized (this) {
+            repository.deleteTraceNode(eventId);
+        }
     }
 
     public interface ProgressListener {
@@ -42,7 +52,7 @@ public class MemoryIndexer {
         rebuild(records, null);
     }
 
-    public void rebuild(List<MemoryEvent> records, ProgressListener listener) throws IOException {
+    public synchronized void rebuild(List<MemoryEvent> records, ProgressListener listener) throws IOException {
         repository.clear();
         int batchSize = 200;
         int total = records.size();
@@ -56,41 +66,100 @@ public class MemoryIndexer {
     }
 
     public void index(List<MemoryEvent> records) throws IOException {
+        indexMissing(records);
+    }
+
+    /**
+     * Idempotently indexes only active events that do not yet have a TRACE node in the graph store.
+     * Safe under repeated foreground retries, background crash recovery, and concurrent callers.
+     */
+    public synchronized int indexMissing(List<MemoryEvent> records) throws IOException {
+        if (records == null || records.isEmpty()) {
+            return 0;
+        }
+        List<MemoryEvent> active = new ArrayList<>();
+        List<String> activeIds = new ArrayList<>();
+        for (MemoryEvent record : records) {
+            if (record != null && !record.deleted() && record.id() != null && !record.id().isBlank()) {
+                active.add(record);
+                activeIds.add(record.id());
+            }
+        }
+        if (active.isEmpty()) {
+            return 0;
+        }
+
+        Set<String> existingTraceIds = new LinkedHashSet<>(repository.findExistingTraceIds(activeIds));
+        List<MemoryEvent> missing = active.stream()
+                .filter(record -> !existingTraceIds.contains(record.id()))
+                .toList();
+        if (missing.isEmpty()) {
+            return 0;
+        }
+
         Map<String, MemoryNode> nodeCache = new LinkedHashMap<>();
         for (MemoryNode node : repository.loadNodes()) {
-            nodeCache.put(key(node.layer(), node.label()), node);
+            if (node.layer() == MemoryLayer.TRACE) {
+                existingTraceIds.add(node.id());
+            } else {
+                nodeCache.put(key(node.layer(), node.label()), node);
+            }
+        }
+        Set<String> existingLinkKeys = new LinkedHashSet<>();
+        for (MemoryLink existingLink : repository.loadLinks()) {
+            existingLinkKeys.add(linkKey(existingLink.fromNodeId(), existingLink.toNodeId(), existingLink.type()));
         }
 
         List<MemoryNode> newNodes = new ArrayList<>();
         List<MemoryLink> newLinks = new ArrayList<>();
-        for (MemoryEvent record : records) {
-            if (record.deleted()) {
+        int indexedCount = 0;
+        for (MemoryEvent record : missing) {
+            if (!existingTraceIds.add(record.id())) {
                 continue;
             }
-
             Instant now = Instant.now();
             MemoryNode trace = traceNode(record, now);
             newNodes.add(trace);
+            indexedCount++;
 
             MemoryNode schema = ensureNode(nodeCache, newNodes, MemoryLayer.SCHEMA, schemaLabel(record), now);
             MemoryNode theme = ensureNode(nodeCache, newNodes, MemoryLayer.THEME, themeLabel(record), now);
             MemoryNode concept = ensureNode(nodeCache, newNodes, MemoryLayer.CONCEPT, conceptLabel(record), now);
 
-            newLinks.add(link(theme.id(), schema.id(), MemoryLinkType.PART_OF, 0.9, now));
-            newLinks.add(link(concept.id(), theme.id(), MemoryLinkType.PART_OF, 0.9, now));
-            newLinks.add(link(trace.id(), concept.id(), MemoryLinkType.DERIVED_FROM, 1.0, now));
+            addLinkIfAbsent(existingLinkKeys, newLinks, theme.id(), schema.id(), MemoryLinkType.PART_OF, 0.9, now);
+            addLinkIfAbsent(existingLinkKeys, newLinks, concept.id(), theme.id(), MemoryLinkType.PART_OF, 0.9, now);
+            addLinkIfAbsent(existingLinkKeys, newLinks, trace.id(), concept.id(), MemoryLinkType.DERIVED_FROM, 1.0, now);
 
             for (String entity : record.entities()) {
                 if (!entity.equals(concept.label())) {
                     MemoryNode entityConcept = ensureNode(nodeCache, newNodes, MemoryLayer.CONCEPT, entity, now);
-                    newLinks.add(link(concept.id(), entityConcept.id(), MemoryLinkType.RELATED, 0.55, now));
-                    newLinks.add(link(trace.id(), entityConcept.id(), MemoryLinkType.DERIVED_FROM, 0.75, now));
+                    addLinkIfAbsent(existingLinkKeys, newLinks, concept.id(), entityConcept.id(), MemoryLinkType.RELATED, 0.55, now);
+                    addLinkIfAbsent(existingLinkKeys, newLinks, trace.id(), entityConcept.id(), MemoryLinkType.DERIVED_FROM, 0.75, now);
                 }
             }
         }
 
         repository.appendNodes(newNodes);
         repository.appendLinks(newLinks);
+        return indexedCount;
+    }
+
+    private void addLinkIfAbsent(
+            Set<String> existingLinkKeys,
+            List<MemoryLink> newLinks,
+            String fromNodeId,
+            String toNodeId,
+            MemoryLinkType type,
+            double weight,
+            Instant now
+    ) {
+        if (existingLinkKeys.add(linkKey(fromNodeId, toNodeId, type))) {
+            newLinks.add(link(fromNodeId, toNodeId, type, weight, now));
+        }
+    }
+
+    private static String linkKey(String fromNodeId, String toNodeId, MemoryLinkType type) {
+        return fromNodeId + "->" + toNodeId + ":" + type.name();
     }
 
     private MemoryNode ensureNode(

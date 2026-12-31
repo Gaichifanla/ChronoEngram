@@ -131,11 +131,14 @@ public class AssociativeMemoryEngine {
         }
     }
 
+    private static final int EVENT_LOCK_STRIPES = 64;
+
     private final AssociativeMemoryRepository repository;
     private final SparseUnitEncoder encoder;
     private final SnowflakeIdGenerator idGenerator = SnowflakeIdGenerator.defaultGenerator();
     private final ConcurrentHashMap<String, LongAdder> pendingTouches = new ConcurrentHashMap<>();
     private final AtomicBoolean flushScheduled = new AtomicBoolean(false);
+    private final Object[] eventLocks = createEventLocks();
 
     public AssociativeMemoryEngine(AssociativeMemoryRepository repository, SparseUnitEncoder encoder) {
         this.repository = repository;
@@ -143,59 +146,66 @@ public class AssociativeMemoryEngine {
     }
 
     /**
-     * Pure incremental write: encodes a single event into sparse units, directed CO_OCCUR synapses,
+     * Pure incremental idempotent write: encodes a single event into sparse units, directed CO_OCCUR synapses,
      * and inverted postings without scanning existing memories or rewriting full tables.
+     * If the event already has postings in the repository, this call is a strict no-op so retries/compaction
+     * never double-count unit occurrence frequencies or co-activation weights.
      */
     public void learn(MemoryEvent record) throws IOException {
-        if (record == null || record.deleted()) {
+        if (record == null || record.deleted() || record.id() == null || record.id().isBlank()) {
             return;
         }
-        List<EncodedUnit> encoded = encoder.encodeRecord(record);
-        if (encoded.isEmpty()) {
-            return;
-        }
-
-        long totalDocs = repository.countEngrams() + 1;
-        Instant now = Instant.now();
-
-        Map<String, EncodedUnit> byNormLabel = new LinkedHashMap<>();
-        for (EncodedUnit item : encoded) {
-            byNormLabel.put(TextNormalizer.normalize(item.label()), item);
-        }
-
-        Map<String, MemoryUnit> existingByNorm = new HashMap<>();
-        for (MemoryUnit existing : repository.findUnitsByNormalizedLabels(byNormLabel.keySet())) {
-            existingByNorm.put(TextNormalizer.normalize(existing.label()), existing);
-        }
-
-        List<MemoryUnit> updatedUnits = new ArrayList<>(byNormLabel.size());
-        Map<String, MemoryUnit> unitById = new LinkedHashMap<>();
-        List<String> nonHubIds = new ArrayList<>();
-        double normSq = 0.0;
-        Map<String, Double> strengthByUnitId = new LinkedHashMap<>();
-
-        for (Map.Entry<String, EncodedUnit> entry : byNormLabel.entrySet()) {
-            String normLabel = entry.getKey();
-            EncodedUnit value = entry.getValue();
-            MemoryUnit unit = mergeEncodedUnit(existingByNorm.get(normLabel), value, now);
-            updatedUnits.add(unit);
-            unitById.put(unit.id(), unit);
-            strengthByUnitId.put(unit.id(), value.strength());
-            normSq += value.strength() * value.strength();
-
-            if (!AssociativeScoring.isHub(unit, totalDocs)) {
-                nonHubIds.add(unit.id());
+        synchronized (eventLock(record.id())) {
+            if (repository.hasEngram(record.id())) {
+                return;
             }
-        }
+            List<EncodedUnit> encoded = encoder.encodeRecord(record);
+            if (encoded.isEmpty()) {
+                return;
+            }
 
-        double engramNorm = Math.sqrt(Math.max(normSq, 1e-4));
-        List<EngramPosting> postings = new ArrayList<>(strengthByUnitId.size());
-        for (Map.Entry<String, Double> entry : strengthByUnitId.entrySet()) {
-            postings.add(new EngramPosting(entry.getKey(), record.id(), entry.getValue(), engramNorm));
-        }
+            long totalDocs = repository.countEngrams() + 1;
+            Instant now = Instant.now();
 
-        List<Synapse> updatedSynapses = buildIncrementalDirectedSynapses(nonHubIds, unitById, totalDocs, now);
-        repository.upsertIncremental(updatedUnits, updatedSynapses, postings);
+            Map<String, EncodedUnit> byNormLabel = new LinkedHashMap<>();
+            for (EncodedUnit item : encoded) {
+                byNormLabel.put(TextNormalizer.normalize(item.label()), item);
+            }
+
+            Map<String, MemoryUnit> existingByNorm = new HashMap<>();
+            for (MemoryUnit existing : repository.findUnitsByNormalizedLabels(byNormLabel.keySet())) {
+                existingByNorm.put(TextNormalizer.normalize(existing.label()), existing);
+            }
+
+            List<MemoryUnit> updatedUnits = new ArrayList<>(byNormLabel.size());
+            Map<String, MemoryUnit> unitById = new LinkedHashMap<>();
+            List<String> nonHubIds = new ArrayList<>();
+            double normSq = 0.0;
+            Map<String, Double> strengthByUnitId = new LinkedHashMap<>();
+
+            for (Map.Entry<String, EncodedUnit> entry : byNormLabel.entrySet()) {
+                String normLabel = entry.getKey();
+                EncodedUnit value = entry.getValue();
+                MemoryUnit unit = mergeEncodedUnit(existingByNorm.get(normLabel), value, now);
+                updatedUnits.add(unit);
+                unitById.put(unit.id(), unit);
+                strengthByUnitId.put(unit.id(), value.strength());
+                normSq += value.strength() * value.strength();
+
+                if (!AssociativeScoring.isHub(unit, totalDocs)) {
+                    nonHubIds.add(unit.id());
+                }
+            }
+
+            double engramNorm = Math.sqrt(Math.max(normSq, 1e-4));
+            List<EngramPosting> postings = new ArrayList<>(strengthByUnitId.size());
+            for (Map.Entry<String, Double> entry : strengthByUnitId.entrySet()) {
+                postings.add(new EngramPosting(entry.getKey(), record.id(), entry.getValue(), engramNorm));
+            }
+
+            List<Synapse> updatedSynapses = buildIncrementalDirectedSynapses(nonHubIds, unitById, totalDocs, now);
+            repository.upsertIncremental(updatedUnits, updatedSynapses, postings);
+        }
     }
 
     /**
@@ -218,7 +228,24 @@ public class AssociativeMemoryEngine {
      * Removes postings for a soft-deleted event so deleted facts stop appearing in associative recall.
      */
     public void forgetEvent(String eventId) throws IOException {
-        repository.deletePostingsForEvent(eventId);
+        if (eventId == null || eventId.isBlank()) {
+            return;
+        }
+        synchronized (eventLock(eventId)) {
+            repository.deletePostingsForEvent(eventId);
+        }
+    }
+
+    private Object eventLock(String eventId) {
+        return eventLocks[Math.floorMod(eventId.hashCode(), eventLocks.length)];
+    }
+
+    private static Object[] createEventLocks() {
+        Object[] locks = new Object[EVENT_LOCK_STRIPES];
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
     }
 
     /**

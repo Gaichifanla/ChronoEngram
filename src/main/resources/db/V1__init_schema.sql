@@ -84,6 +84,9 @@ CREATE INDEX IF NOT EXISTS idx_memory_event_relations_from
 CREATE INDEX IF NOT EXISTS idx_memory_event_relations_to
     ON memory_event_relations (to_event_id);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_memory_event_relations_edge
+    ON memory_event_relations (namespace, from_event_id, to_event_id, relation_type);
+
 -- 3. Hierarchical semantic memory graph nodes (Schema -> Theme -> Concept -> Trace)
 CREATE TABLE IF NOT EXISTS memory_graph_nodes (
     id                VARCHAR(64) PRIMARY KEY,
@@ -125,3 +128,6 @@ CREATE INDEX IF NOT EXISTS idx_memory_graph_links_from
 
 CREATE INDEX IF NOT EXISTS idx_memory_graph_links_to
     ON memory_graph_links (namespace, to_node_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_memory_graph_links_edge
+    ON memory_graph_links (namespace, from_node_id, to_node_id, link_type);

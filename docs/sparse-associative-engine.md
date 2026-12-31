@@ -86,8 +86,9 @@
 前台写入只负责本地共现，跨事件关系与全局图治理交给独立进程 `./run-consolidator.sh`（或内嵌 `ConsolidationScheduler`）：
 
 - **Minor Consolidation（增量水位线）**：
+  - 优先触发前台热重试钩子（如已绑定）；
   - 按 `last_processed_learned_at` 水位线分批拉取新事件；
-  - 补建缺失倒排；
+  - 幂等补建缺失的稀疏联想倒排、时间轴关系与分层图（`TRACE` / `CONCEPT` / `THEME` / `SCHEMA`）节点及边；
   - 沿同主题时间轴编织跨事件 `TEMPORAL` 突触，沿 `CORRECTS / UPDATES / CONFIRMS` 关系编织 `CORRECTION` 突触。
 - **Major Consolidation（全量压实）**：
   - 在 PostgreSQL 上通过 `consolidateSmart(true)` 走 **零 JVM 堆内** 路径（`consolidateMajorInPlace`）：
@@ -96,6 +97,14 @@
     3. 集合式 SQL 原地重算全图有向 PMI×IDF 权重；
     4. 删除 Hub 关联边、低于阈值的弱边，并按窗口函数将每词每类出度裁剪至 Top-64；
     5. 同步 `assoc_units.degree` 与 `assoc_compaction_state.engram_count`。
+
+### 6.1 写入一致性与故障恢复三大不变式
+
+主表 `memory_events` 是唯一持久真源，时间轴、分层图与稀疏联想均为可重建派生索引，全链路遵循三条硬约束：
+
+1. **索引幂等**：同一 `eventId` 无论被前台补偿、后台巩固还是并发线程重复执行多少次，结果与执行一次严格一致——时间轴按 `(namespace, from_event_id, to_event_id, relation_type)` 唯一约束去重；分层图跳过已有 `TRACE` 并按 `(namespace, from_node_id, to_node_id, link_type)` 唯一约束去重；稀疏联想在按 `eventId` 分段锁内通过 `hasEngram(eventId)` 短路，绝不重复累加 `occurrenceCount` / `coActivationCount` / `engramCount`。
+2. **遗忘不可逆**：`deleteByPrefix` 在同一 `eventId` 互斥锁内立即移除待补偿任务、执行主表软删并清理三类派生索引；待补偿任务仅持有 ID（不缓存旧对象快照），执行前必回查主表最新状态，已删除事件禁止被任何前后台任务重新激活。
+3. **派生索引全可重建**：内存待补偿队列仅为有界热重试缓冲（上限 `4096`）；即使 JVM 崩溃重启导致内存队列清空或任意派生索引损坏，后台巩固器仍可直接从 `memory_events` 水位线或全量主表无损恢复全部三类派生索引。
 
 ---
 

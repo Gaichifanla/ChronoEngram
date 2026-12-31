@@ -1,5 +1,6 @@
 package com.jinjin.memory.infrastructure.associative;
 
+import com.jinjin.memory.application.MemoryIndexer;
 import com.jinjin.memory.domain.CompactionState;
 import com.jinjin.memory.domain.ConsolidationReport;
 import com.jinjin.memory.domain.EventRelationType;
@@ -32,11 +33,11 @@ import java.util.stream.Collectors;
  *
  * Foreground writes remain pure O(1) incremental appends; this consolidator runs asynchronously
  * in two modes:
- * - Minor Consolidation (incremental watermark): backfills missing postings and weaves cross-event
- *   TEMPORAL (same-topic sequential) and CORRECTION (old -> revised) synapses.
+ * - Minor Consolidation (incremental watermark): backfills missing associative postings, timeline
+ *   relations, and hierarchical graph nodes, and weaves cross-event TEMPORAL and CORRECTION synapses.
  * - Major Consolidation (full compaction): globally recalibrates directed PMI/IDF weights,
  *   strips synapses on newly-grown Hub units (preserving lossless postings), caps per-unit fan-out,
- *   removes orphan postings for deleted events, and compacts storage logs / degree stats.
+ *   removes orphan derived entries for deleted events, and compacts storage logs / degree stats.
  */
 public class AssociativeConsolidator {
     public static final int DEFAULT_MINOR_BATCH_LIMIT = 500;
@@ -54,8 +55,11 @@ public class AssociativeConsolidator {
     private final MemoryTimelineRepository timelineRepository;
     private final AssociativeMemoryRepository associativeRepository;
     private final AssociativeMemoryEngine associativeEngine;
+    private final MemoryIndexer graphIndexer;
+    private final Runnable onGraphUpdated;
     private final int minorBatchLimit;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private volatile Runnable beforeConsolidateHook;
 
     public AssociativeConsolidator(
             String namespace,
@@ -64,7 +68,8 @@ public class AssociativeConsolidator {
             AssociativeMemoryRepository associativeRepository,
             AssociativeMemoryEngine associativeEngine
     ) {
-        this(namespace, memoryRepository, timelineRepository, associativeRepository, associativeEngine, DEFAULT_MINOR_BATCH_LIMIT);
+        this(namespace, memoryRepository, timelineRepository, associativeRepository, associativeEngine,
+                null, null, DEFAULT_MINOR_BATCH_LIMIT);
     }
 
     public AssociativeConsolidator(
@@ -75,12 +80,45 @@ public class AssociativeConsolidator {
             AssociativeMemoryEngine associativeEngine,
             int minorBatchLimit
     ) {
+        this(namespace, memoryRepository, timelineRepository, associativeRepository, associativeEngine,
+                null, null, minorBatchLimit);
+    }
+
+    public AssociativeConsolidator(
+            String namespace,
+            MemoryRepository memoryRepository,
+            MemoryTimelineRepository timelineRepository,
+            AssociativeMemoryRepository associativeRepository,
+            AssociativeMemoryEngine associativeEngine,
+            MemoryIndexer graphIndexer,
+            Runnable onGraphUpdated
+    ) {
+        this(namespace, memoryRepository, timelineRepository, associativeRepository, associativeEngine,
+                graphIndexer, onGraphUpdated, DEFAULT_MINOR_BATCH_LIMIT);
+    }
+
+    public AssociativeConsolidator(
+            String namespace,
+            MemoryRepository memoryRepository,
+            MemoryTimelineRepository timelineRepository,
+            AssociativeMemoryRepository associativeRepository,
+            AssociativeMemoryEngine associativeEngine,
+            MemoryIndexer graphIndexer,
+            Runnable onGraphUpdated,
+            int minorBatchLimit
+    ) {
         this.namespace = (namespace == null || namespace.isBlank()) ? "default" : namespace;
         this.memoryRepository = memoryRepository;
         this.timelineRepository = timelineRepository;
         this.associativeRepository = associativeRepository;
         this.associativeEngine = associativeEngine;
+        this.graphIndexer = graphIndexer;
+        this.onGraphUpdated = onGraphUpdated;
         this.minorBatchLimit = Math.max(10, minorBatchLimit);
+    }
+
+    public void setBeforeConsolidateHook(Runnable beforeConsolidateHook) {
+        this.beforeConsolidateHook = beforeConsolidateHook;
     }
 
     public ConsolidationReport consolidateMinor() throws IOException {
@@ -155,6 +193,7 @@ public class AssociativeConsolidator {
         }
         long startedNs = System.nanoTime();
         try {
+            runBeforeConsolidateHook();
             Instant now = Instant.now();
             CompactionState previousState = associativeRepository.loadCompactionState();
             int orphanPostingsRemoved = associativeRepository.pruneDeletedEventPostings(Set.of());
@@ -199,15 +238,21 @@ public class AssociativeConsolidator {
         }
         long startedNs = System.nanoTime();
         try {
+            runBeforeConsolidateHook();
             Instant now = Instant.now();
             CompactionState previousState = associativeRepository.loadCompactionState();
 
             // 1. Select batch: watermark incremental for Minor, full active corpus for Major
             List<MemoryEvent> batch;
+            List<MemoryEvent> deletedEvents = List.of();
             if (major) {
-                batch = memoryRepository.load().stream()
+                List<MemoryEvent> allRecords = memoryRepository.load();
+                batch = allRecords.stream()
                         .filter(e -> !e.deleted())
                         .sorted(Comparator.comparing(MemoryEvent::learnedAt))
+                        .toList();
+                deletedEvents = allRecords.stream()
+                        .filter(MemoryEvent::deleted)
                         .toList();
             } else {
                 batch = memoryRepository.findLearnedAfter(previousState.lastProcessedLearnedAt(), minorBatchLimit);
@@ -222,14 +267,14 @@ public class AssociativeConsolidator {
 
             Set<String> batchIds = batch.stream().map(MemoryEvent::id).collect(Collectors.toCollection(LinkedHashSet::new));
 
-            // 2. Backfill postings for any event missing associative index entries
+            // 2a. Backfill postings for any active event missing associative index entries (idempotent)
             Map<String, List<EngramPosting>> postingsByEvent = new LinkedHashMap<>(
                     associativeRepository.findPostingsByEventIds(batchIds)
             );
             int backfilled = 0;
             List<String> backfilledIds = new ArrayList<>();
             for (MemoryEvent event : batch) {
-                if (!postingsByEvent.containsKey(event.id())) {
+                if (!event.deleted() && !postingsByEvent.containsKey(event.id())) {
                     associativeEngine.learn(event);
                     backfilled++;
                     backfilledIds.add(event.id());
@@ -237,6 +282,14 @@ public class AssociativeConsolidator {
             }
             if (!backfilledIds.isEmpty()) {
                 postingsByEvent.putAll(associativeRepository.findPostingsByEventIds(backfilledIds));
+            }
+
+            // 2b. Backfill missing hierarchical graph TRACE nodes & links (idempotent crash recovery)
+            if (graphIndexer != null && !batch.isEmpty()) {
+                int graphBackfilled = graphIndexer.indexMissing(batch);
+                if (graphBackfilled > 0 && onGraphUpdated != null) {
+                    onGraphUpdated.run();
+                }
             }
 
             long totalDocs = Math.max(1L, associativeRepository.countEngrams());
@@ -252,9 +305,9 @@ public class AssociativeConsolidator {
                     : memoryRepository.findByTopicKeys(touchedTopics);
 
             List<MemoryEventRelation> allRelations = timelineRepository.loadRelations();
-            Set<String> existingRelationPairs = new LinkedHashSet<>();
+            Set<String> existingRelationKeys = new LinkedHashSet<>();
             for (MemoryEventRelation rel : allRelations) {
-                existingRelationPairs.add(rel.fromEventId() + "->" + rel.toEventId());
+                existingRelationKeys.add(rel.fromEventId() + "->" + rel.toEventId() + ":" + rel.type().name());
             }
 
             List<MemoryEventRelation> relevantRelations = new ArrayList<>(allRelations.stream()
@@ -273,15 +326,15 @@ public class AssociativeConsolidator {
                 for (int i = 1; i < timeline.size(); i++) {
                     MemoryEvent prev = timeline.get(i - 1);
                     MemoryEvent curr = timeline.get(i);
-                    String pairKey = prev.id() + "->" + curr.id();
-                    if (!existingRelationPairs.contains(pairKey)) {
-                        EventRelationType relType = switch (curr.eventType()) {
-                            case CONFIRMATION -> EventRelationType.CONFIRMS;
-                            case CORRECTION -> EventRelationType.CORRECTS;
-                            case UPDATE -> EventRelationType.UPDATES;
-                            case RECALL -> EventRelationType.RECALLS;
-                            default -> EventRelationType.SAME_TOPIC;
-                        };
+                    EventRelationType relType = switch (curr.eventType()) {
+                        case CONFIRMATION -> EventRelationType.CONFIRMS;
+                        case CORRECTION -> EventRelationType.CORRECTS;
+                        case UPDATE -> EventRelationType.UPDATES;
+                        case RECALL -> EventRelationType.RECALLS;
+                        default -> EventRelationType.SAME_TOPIC;
+                    };
+                    String relKey = prev.id() + "->" + curr.id() + ":" + relType.name();
+                    if (!existingRelationKeys.contains(relKey)) {
                         MemoryEventRelation repaired = new MemoryEventRelation(
                                 "rel-repair-" + prev.id() + "-" + curr.id(),
                                 curr.topicKey(),
@@ -291,7 +344,7 @@ public class AssociativeConsolidator {
                                 Math.min(prev.confidence(), curr.confidence())
                         );
                         timelineRepository.append(repaired);
-                        existingRelationPairs.add(pairKey);
+                        existingRelationKeys.add(relKey);
                         if (relType == EventRelationType.CORRECTS
                                 || relType == EventRelationType.UPDATES
                                 || relType == EventRelationType.CONFIRMS) {
@@ -390,6 +443,15 @@ public class AssociativeConsolidator {
             if (major) {
                 Set<String> activeIds = batch.stream().map(MemoryEvent::id).collect(Collectors.toSet());
                 orphanPostingsRemoved = associativeRepository.pruneDeletedEventPostings(activeIds);
+                for (MemoryEvent deleted : deletedEvents) {
+                    timelineRepository.deleteRelationsForEvent(deleted.id());
+                    if (graphIndexer != null) {
+                        graphIndexer.forgetEvent(deleted.id());
+                    }
+                }
+                if (!deletedEvents.isEmpty() && graphIndexer != null && onGraphUpdated != null) {
+                    onGraphUpdated.run();
+                }
 
                 // Refresh totalDocs after orphan cleanup
                 long globalDocs = Math.max(1L, associativeRepository.countEngrams());
@@ -570,6 +632,13 @@ public class AssociativeConsolidator {
             return TEMPORAL_FORWARD_BOOST;
         }
         return 1.0;
+    }
+
+    private void runBeforeConsolidateHook() {
+        Runnable hook = beforeConsolidateHook;
+        if (hook != null) {
+            hook.run();
+        }
     }
 
     private static Instant maxInstant(Instant a, Instant b) {

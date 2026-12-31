@@ -82,6 +82,8 @@ class PostgresInfrastructureTest {
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_event_relations")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_graph_nodes")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("CREATE TABLE IF NOT EXISTS memory_graph_links")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("uq_memory_event_relations_edge")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("uq_memory_graph_links_edge")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("USING hnsw")));
     }
 

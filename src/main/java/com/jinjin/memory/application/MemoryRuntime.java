@@ -121,9 +121,6 @@ public final class MemoryRuntime implements AutoCloseable {
             timelineRepository = new PostgresMemoryTimelineRepository(dataSource, pgConfig);
             associativeRepository = new PostgresAssociativeMemoryRepository(dataSource, pgConfig);
             associativeMemory = new AssociativeMemoryEngine(associativeRepository, new SparseUnitEncoder());
-            consolidator = new AssociativeConsolidator(
-                    pgConfig.namespace(), pgRepo, timelineRepository, associativeRepository, associativeMemory
-            );
 
             if (associativeEnabled) {
                 retrievers.add(new AssociativeRetriever(associativeMemory, pgRepo));
@@ -150,9 +147,6 @@ public final class MemoryRuntime implements AutoCloseable {
             timelineRepository = new JsonlMemoryTimelineRepository(dataDir.resolve("timeline"));
             associativeRepository = new JsonlAssociativeMemoryRepository(dataDir.resolve("associative"));
             associativeMemory = new AssociativeMemoryEngine(associativeRepository, new SparseUnitEncoder());
-            consolidator = new AssociativeConsolidator(
-                    "local", repository, timelineRepository, associativeRepository, associativeMemory
-            );
 
             if (associativeEnabled) {
                 retrievers.add(new AssociativeRetriever(associativeMemory, repository));
@@ -171,6 +165,12 @@ public final class MemoryRuntime implements AutoCloseable {
         );
         MemoryIndexer indexer = new MemoryIndexer(graphRepository);
         MemoryTimelineIndexer timelineIndexer = new MemoryTimelineIndexer(timelineRepository);
+        HierarchicalRecallEngine recallEngine = new HierarchicalRecallEngine(graphRepository);
+        String consolidatorNamespace = postgresMode ? pgConfig.namespace() : "local";
+        consolidator = new AssociativeConsolidator(
+                consolidatorNamespace, repository, timelineRepository, associativeRepository, associativeMemory,
+                indexer, recallEngine::invalidate
+        );
         Optional<SemanticServiceClient> semanticClient = SemanticServiceClient.fromEnvironment();
         semanticClient.ifPresentOrElse(
                 client -> {
@@ -184,7 +184,6 @@ public final class MemoryRuntime implements AutoCloseable {
         );
 
         SemanticEnricher enricher = new SemanticEnricher(semanticClient);
-        HierarchicalRecallEngine recallEngine = new HierarchicalRecallEngine(graphRepository);
 
         DefaultMemoryService service = new DefaultMemoryService(
                 repository,
@@ -275,8 +274,10 @@ public final class MemoryRuntime implements AutoCloseable {
         MemoryTimelineRepository timelineRepo = new PostgresMemoryTimelineRepository(postgresDataSource, scoped);
         AssociativeMemoryRepository assocRepo = new PostgresAssociativeMemoryRepository(postgresDataSource, scoped);
         AssociativeMemoryEngine assocEngine = new AssociativeMemoryEngine(assocRepo, new SparseUnitEncoder());
+        MemoryIndexer scopedIndexer = new MemoryIndexer(graphRepo);
+        HierarchicalRecallEngine scopedRecallEngine = new HierarchicalRecallEngine(graphRepo);
         AssociativeConsolidator scopedConsolidator = new AssociativeConsolidator(
-                ns, pgRepo, timelineRepo, assocRepo, assocEngine
+                ns, pgRepo, timelineRepo, assocRepo, assocEngine, scopedIndexer, scopedRecallEngine::invalidate
         );
 
         List<CandidateRetriever> retrievers = new ArrayList<>();
@@ -300,7 +301,7 @@ public final class MemoryRuntime implements AutoCloseable {
         DefaultMemoryService scopedService = new DefaultMemoryService(
                 pgRepo,
                 graphRepo,
-                new MemoryIndexer(graphRepo),
+                scopedIndexer,
                 new MemoryTimelineIndexer(timelineRepo),
                 new EventTemporalParser(),
                 new TopicKeyResolver(),
@@ -308,7 +309,7 @@ public final class MemoryRuntime implements AutoCloseable {
                 new SemanticEnricher(semanticClient),
                 semanticClient,
                 new SearchEngine(),
-                new HierarchicalRecallEngine(graphRepo),
+                scopedRecallEngine,
                 assocEngine,
                 scopedConsolidator,
                 new HybridRecallPipeline(retrievers, timelineLoader, new ContextPackSelector()),

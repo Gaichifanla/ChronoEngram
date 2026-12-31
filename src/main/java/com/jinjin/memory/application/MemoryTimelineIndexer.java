@@ -26,14 +26,27 @@ public class MemoryTimelineIndexer {
     }
 
     public void index(MemoryEvent event, Optional<MemoryEvent> previous) throws IOException {
-        if (previous != null && previous.isPresent()) {
-            repository.append(relation(previous.get(), event));
+        if (event == null || event.deleted() || previous == null || previous.isEmpty()) {
+            return;
         }
+        MemoryEvent prev = previous.get();
+        if (prev.deleted() || prev.id().equals(event.id())) {
+            return;
+        }
+        repository.append(relation(prev, event));
+    }
+
+    public void forgetEvent(String eventId) throws IOException {
+        repository.deleteRelationsForEvent(eventId);
     }
 
     public void index(MemoryEvent event, List<MemoryEvent> existingEvents) throws IOException {
+        if (event == null || event.deleted()) {
+            return;
+        }
         Optional<MemoryEvent> previous = existingEvents.stream()
                 .filter(existing -> !existing.deleted())
+                .filter(existing -> !existing.id().equals(event.id()))
                 .filter(existing -> existing.topicKey().equals(event.topicKey()))
                 .max(KNOWLEDGE_ORDER);
         index(event, previous);

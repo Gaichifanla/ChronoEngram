@@ -581,6 +581,24 @@ public class PostgresAssociativeMemoryRepository implements AssociativeMemoryRep
     }
 
     @Override
+    public boolean hasEngram(String eventId) throws IOException {
+        if (eventId == null || eventId.isBlank()) {
+            return false;
+        }
+        String sql = "SELECT 1 FROM assoc_engram_postings WHERE namespace = ? AND event_id = ? LIMIT 1";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setString(2, eventId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new IOException("检查 assoc_engram_postings 幂等性失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
     public void deletePostingsForEvent(String eventId) throws IOException {
         if (eventId == null || eventId.isBlank()) {
             return;

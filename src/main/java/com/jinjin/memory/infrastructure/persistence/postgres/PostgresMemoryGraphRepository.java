@@ -14,8 +14,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
     private static final String UPSERT_NODE_SQL = """
@@ -43,12 +46,9 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
                 id, namespace, from_node_id, to_node_id, link_type,
                 weight, confidence, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (id) DO UPDATE SET
-                from_node_id = EXCLUDED.from_node_id,
-                to_node_id = EXCLUDED.to_node_id,
-                link_type = EXCLUDED.link_type,
-                weight = EXCLUDED.weight,
-                confidence = EXCLUDED.confidence,
+            ON CONFLICT (namespace, from_node_id, to_node_id, link_type) DO UPDATE SET
+                weight = GREATEST(memory_graph_links.weight, EXCLUDED.weight),
+                confidence = GREATEST(memory_graph_links.confidence, EXCLUDED.confidence),
                 updated_at = EXCLUDED.updated_at
             """;
 
@@ -164,6 +164,50 @@ public class PostgresMemoryGraphRepository implements MemoryGraphRepository {
                     "DELETE FROM memory_graph_nodes WHERE namespace = ?")) {
                 delNodes.setString(1, namespace);
                 delNodes.executeUpdate();
+            }
+        });
+    }
+
+    @Override
+    public Set<String> findExistingTraceIds(Collection<String> eventIds) throws IOException {
+        if (eventIds == null || eventIds.isEmpty()) {
+            return Set.of();
+        }
+        String sql = "SELECT id FROM memory_graph_nodes WHERE namespace = ? AND layer = 'TRACE' AND id = ANY(?)";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setArray(2, PostgresJdbc.toVarcharArray(connection, eventIds));
+            Set<String> found = new LinkedHashSet<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    found.add(rs.getString("id"));
+                }
+            }
+            return found;
+        } catch (SQLException e) {
+            throw new IOException("查询 PostgreSQL TRACE 节点失败: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void deleteTraceNode(String eventId) throws IOException {
+        if (eventId == null || eventId.isBlank()) {
+            return;
+        }
+        PostgresJdbc.inTransactionVoid(dataSource, "删除 PostgreSQL TRACE 节点失败", connection -> {
+            try (PreparedStatement delLinks = connection.prepareStatement(
+                    "DELETE FROM memory_graph_links WHERE namespace = ? AND (from_node_id = ? OR to_node_id = ?)")) {
+                delLinks.setString(1, namespace);
+                delLinks.setString(2, eventId);
+                delLinks.setString(3, eventId);
+                delLinks.executeUpdate();
+            }
+            try (PreparedStatement delNode = connection.prepareStatement(
+                    "DELETE FROM memory_graph_nodes WHERE namespace = ? AND layer = 'TRACE' AND id = ?")) {
+                delNode.setString(1, namespace);
+                delNode.setString(2, eventId);
+                delNode.executeUpdate();
             }
         });
     }

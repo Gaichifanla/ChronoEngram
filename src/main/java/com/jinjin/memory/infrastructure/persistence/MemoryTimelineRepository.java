@@ -11,4 +11,7 @@ public interface MemoryTimelineRepository {
     void append(MemoryEventRelation relation) throws IOException;
 
     void replaceAll(List<MemoryEventRelation> relations) throws IOException;
+
+    default void deleteRelationsForEvent(String eventId) throws IOException {
+    }
 }

@@ -139,6 +139,13 @@ public interface AssociativeMemoryRepository {
 
     Map<String, List<EngramPosting>> findPostingsByEventIds(Collection<String> eventIds) throws IOException;
 
+    default boolean hasEngram(String eventId) throws IOException {
+        if (eventId == null || eventId.isBlank()) {
+            return false;
+        }
+        return !findPostingsByEventIds(List.of(eventId)).isEmpty();
+    }
+
     int pruneDeletedEventPostings(Set<String> activeEventIds) throws IOException;
 
     /**

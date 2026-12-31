@@ -67,10 +67,13 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     private static final int SEARCH_CANDIDATE_CAP = 6000;
     private static final int SEARCH_RECENT_FALLBACK = 4000;
     static final long DUPLICATE_RETRY_WINDOW_SECONDS = 5L;
+    static final Duration DUPLICATE_RETRY_WINDOW = Duration.ofSeconds(DUPLICATE_RETRY_WINDOW_SECONDS);
+    static final int MAX_PENDING_INDEX_REPAIRS = 4096;
+    private static final int EVENT_LOCK_STRIPES = 64;
 
     private record PendingIndexRepair(
-            MemoryEvent event,
-            Optional<MemoryEvent> previous,
+            String eventId,
+            String previousEventId,
             boolean needsTimeline,
             boolean needsGraph,
             boolean needsAssociative
@@ -96,6 +99,7 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
     private final AutoTagger fallbackTagger = new AutoTagger();
     private final SnowflakeIdGenerator idGenerator;
     private final ConcurrentHashMap<String, PendingIndexRepair> pendingIndexRepairs = new ConcurrentHashMap<>();
+    private final Object[] eventLocks = createEventLocks();
 
     private KeywordIndex keywordIndex = new KeywordIndex(Map.of());
 
@@ -157,6 +161,9 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         this.associativeEnabled = associativeEnabled;
         this.keywordIndex = keywordIndexFile == null ? new KeywordIndex(Map.of()) : KeywordIndex.load(keywordIndexFile);
         this.idGenerator = SnowflakeIdGenerator.defaultGenerator();
+        if (this.associativeConsolidator != null) {
+            this.associativeConsolidator.setBeforeConsolidateHook(this::repairPendingIndexes);
+        }
     }
 
     @Override
@@ -236,16 +243,34 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         }
 
         if (timelineFailed || graphFailed || associativeFailed) {
-            pendingIndexRepairs.put(
+            enqueuePendingRepair(new PendingIndexRepair(
                     record.id(),
-                    new PendingIndexRepair(record, previous, timelineFailed, graphFailed, associativeFailed)
-            );
+                    previous.map(MemoryEvent::id).orElse(null),
+                    timelineFailed,
+                    graphFailed,
+                    associativeFailed
+            ));
         }
         return record;
     }
 
+    private void enqueuePendingRepair(PendingIndexRepair task) {
+        if (pendingIndexRepairs.containsKey(task.eventId())) {
+            pendingIndexRepairs.put(task.eventId(), task);
+            return;
+        }
+        if (pendingIndexRepairs.size() >= MAX_PENDING_INDEX_REPAIRS) {
+            LOGGER.log(Level.WARNING, "内存待补偿队列已达上限(" + MAX_PENDING_INDEX_REPAIRS
+                    + ")，交由后台巩固基于主表水位回填, eventId=" + task.eventId());
+            return;
+        }
+        pendingIndexRepairs.put(task.eventId(), task);
+    }
+
     /**
      * Retries any secondary index updates that failed after durable primary event persistence.
+     * Re-reads authoritative state from the primary store inside a per-event lock so deleted events
+     * are never resurrected and concurrent repair/delete calls stay strictly idempotent.
      */
     public int repairPendingIndexes() {
         if (pendingIndexRepairs.isEmpty()) {
@@ -253,49 +278,65 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         }
         int repaired = 0;
         for (String eventId : List.copyOf(pendingIndexRepairs.keySet())) {
-            PendingIndexRepair task = pendingIndexRepairs.get(eventId);
-            if (task == null) {
-                continue;
-            }
-            boolean needsTimeline = task.needsTimeline();
-            boolean needsGraph = task.needsGraph();
-            boolean needsAssociative = task.needsAssociative();
+            synchronized (eventLock(eventId)) {
+                PendingIndexRepair task = pendingIndexRepairs.get(eventId);
+                if (task == null) {
+                    continue;
+                }
+                MemoryEvent current;
+                try {
+                    current = loadActiveEvent(eventId);
+                } catch (IOException | RuntimeException e) {
+                    LOGGER.log(Level.WARNING, "补偿前读取主表事件失败, eventId=" + eventId, e);
+                    continue;
+                }
+                if (current == null || current.deleted()) {
+                    pendingIndexRepairs.remove(eventId);
+                    cleanupDerivedIndexesBestEffort(eventId);
+                    continue;
+                }
 
-            if (needsTimeline) {
-                try {
-                    timelineIndexer.index(task.event(), task.previous());
-                    needsTimeline = false;
-                } catch (IOException | RuntimeException e) {
-                    LOGGER.log(Level.WARNING, "补偿修复时间轴索引失败, eventId=" + eventId, e);
+                boolean needsTimeline = task.needsTimeline();
+                boolean needsGraph = task.needsGraph();
+                boolean needsAssociative = task.needsAssociative();
+
+                if (needsTimeline) {
+                    try {
+                        Optional<MemoryEvent> activePrev = resolveActivePredecessor(current, task.previousEventId());
+                        timelineIndexer.index(current, activePrev);
+                        needsTimeline = false;
+                    } catch (IOException | RuntimeException e) {
+                        LOGGER.log(Level.WARNING, "补偿修复时间轴索引失败, eventId=" + eventId, e);
+                    }
                 }
-            }
-            if (needsGraph) {
-                try {
-                    indexer.index(task.event());
-                    recallEngine.invalidate();
-                    needsGraph = false;
-                } catch (IOException | RuntimeException e) {
-                    LOGGER.log(Level.WARNING, "补偿修复分层图索引失败, eventId=" + eventId, e);
+                if (needsGraph) {
+                    try {
+                        indexer.index(current);
+                        recallEngine.invalidate();
+                        needsGraph = false;
+                    } catch (IOException | RuntimeException e) {
+                        LOGGER.log(Level.WARNING, "补偿修复分层图索引失败, eventId=" + eventId, e);
+                    }
                 }
-            }
-            if (needsAssociative && associativeEnabled) {
-                try {
-                    associativeMemory.learn(task.event());
+                if (needsAssociative && associativeEnabled) {
+                    try {
+                        associativeMemory.learn(current);
+                        needsAssociative = false;
+                    } catch (IOException | RuntimeException e) {
+                        LOGGER.log(Level.WARNING, "补偿修复稀疏联想索引失败, eventId=" + eventId, e);
+                    }
+                } else {
                     needsAssociative = false;
-                } catch (IOException | RuntimeException e) {
-                    LOGGER.log(Level.WARNING, "补偿修复稀疏联想索引失败, eventId=" + eventId, e);
                 }
-            } else {
-                needsAssociative = false;
-            }
 
-            if (!needsTimeline && !needsGraph && !needsAssociative) {
-                pendingIndexRepairs.remove(eventId);
-                repaired++;
-            } else {
-                pendingIndexRepairs.put(eventId, new PendingIndexRepair(
-                        task.event(), task.previous(), needsTimeline, needsGraph, needsAssociative
-                ));
+                if (!needsTimeline && !needsGraph && !needsAssociative) {
+                    pendingIndexRepairs.remove(eventId);
+                    repaired++;
+                } else {
+                    pendingIndexRepairs.put(eventId, new PendingIndexRepair(
+                            eventId, task.previousEventId(), needsTimeline, needsGraph, needsAssociative
+                    ));
+                }
             }
         }
         return repaired;
@@ -305,9 +346,65 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         return pendingIndexRepairs.size();
     }
 
+    private MemoryEvent loadActiveEvent(String eventId) throws IOException {
+        if (eventId == null || eventId.isBlank()) {
+            return null;
+        }
+        return repository.findByIds(List.of(eventId)).get(eventId);
+    }
+
+    private Optional<MemoryEvent> resolveActivePredecessor(MemoryEvent current, String previousEventId) throws IOException {
+        if (previousEventId != null && !previousEventId.isBlank()) {
+            MemoryEvent directPrev = loadActiveEvent(previousEventId);
+            if (directPrev != null && !directPrev.deleted() && !directPrev.id().equals(current.id())) {
+                return Optional.of(directPrev);
+            }
+        }
+        if (current.topicKey() == null || current.topicKey().isBlank()) {
+            return Optional.empty();
+        }
+        return repository.findByTopicKeys(List.of(current.topicKey())).stream()
+                .filter(e -> !e.deleted() && !e.id().equals(current.id()))
+                .filter(e -> e.learnedAt().isBefore(current.learnedAt()))
+                .max(Comparator.comparing(MemoryEvent::learnedAt));
+    }
+
+    private void cleanupDerivedIndexesBestEffort(String eventId) {
+        if (associativeEnabled) {
+            try {
+                associativeMemory.forgetEvent(eventId);
+            } catch (IOException | RuntimeException e) {
+                LOGGER.log(Level.WARNING, "清理已删除事件的稀疏联想索引失败, eventId=" + eventId, e);
+            }
+        }
+        try {
+            timelineIndexer.forgetEvent(eventId);
+        } catch (IOException | RuntimeException e) {
+            LOGGER.log(Level.WARNING, "清理已删除事件的时间轴关系失败, eventId=" + eventId, e);
+        }
+        try {
+            indexer.forgetEvent(eventId);
+            recallEngine.invalidate();
+        } catch (IOException | RuntimeException e) {
+            LOGGER.log(Level.WARNING, "清理已删除事件的分层图索引失败, eventId=" + eventId, e);
+        }
+    }
+
+    private Object eventLock(String eventId) {
+        return eventLocks[Math.floorMod(eventId.hashCode(), eventLocks.length)];
+    }
+
+    private static Object[] createEventLocks() {
+        Object[] locks = new Object[EVENT_LOCK_STRIPES];
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
     /**
-     * Lossless idempotency guard: only suppresses accidental identical retries within a tight window
-     * when every semantic field (type, topic, content, entities, tags, source, occurredTime) matches.
+     * Lossless idempotency guard: only suppresses accidental identical retries within a strict 5-second window
+     * when every semantic field (type, topic, content, entities, tags, source, occurredTime start & end) matches.
      */
     static boolean isExactDuplicate(MemoryEvent existing, MemoryEvent incoming) {
         if (existing == null || incoming == null) {
@@ -319,8 +416,7 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         if (existing.learnedAt() == null || incoming.learnedAt() == null) {
             return false;
         }
-        long deltaSeconds = Math.abs(Duration.between(existing.learnedAt(), incoming.learnedAt()).toSeconds());
-        if (deltaSeconds > DUPLICATE_RETRY_WINDOW_SECONDS) {
+        if (!withinRetryWindow(existing.learnedAt(), incoming.learnedAt())) {
             return false;
         }
         if (!TextNormalizer.normalize(existing.topicKey()).equals(TextNormalizer.normalize(incoming.topicKey()))) {
@@ -357,10 +453,19 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
                 .equals(TextNormalizer.normalize(right.originalExpression()))) {
             return false;
         }
-        if (left.start() == null || right.start() == null) {
-            return left.start() == right.start();
+        return withinRetryWindowNullable(left.start(), right.start())
+                && withinRetryWindowNullable(left.end(), right.end());
+    }
+
+    private static boolean withinRetryWindowNullable(Instant left, Instant right) {
+        if (left == null || right == null) {
+            return left == right;
         }
-        return Math.abs(Duration.between(left.start(), right.start()).toSeconds()) <= DUPLICATE_RETRY_WINDOW_SECONDS;
+        return withinRetryWindow(left, right);
+    }
+
+    private static boolean withinRetryWindow(Instant left, Instant right) {
+        return Duration.between(left, right).abs().compareTo(DUPLICATE_RETRY_WINDOW) <= 0;
     }
 
     private static Set<String> normalizedSet(List<String> values) {
@@ -580,11 +685,15 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         if (target.isEmpty()) {
             return false;
         }
-        boolean deleted = repository.softDelete(target.get().id());
-        if (deleted && associativeEnabled) {
-            associativeMemory.forgetEvent(target.get().id());
+        String eventId = target.get().id();
+        synchronized (eventLock(eventId)) {
+            pendingIndexRepairs.remove(eventId);
+            boolean deleted = repository.softDelete(eventId);
+            if (deleted) {
+                cleanupDerivedIndexesBestEffort(eventId);
+            }
+            return deleted;
         }
-        return deleted;
     }
 
     @Override
@@ -799,7 +908,7 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         MemoryEvent draft = new MemoryEvent(
                 idGenerator.nextIdString(),
                 "",
-                com.jinjin.memory.domain.EventType.OBSERVATION,
+                EventType.OBSERVATION,
                 TitleGenerator.title(content),
                 content,
                 fallbackTagger.tags(content),

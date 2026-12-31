@@ -164,6 +164,30 @@ class ContextPackSelectorTest {
                 "Memories with identical content but distinct entities must both be retained");
     }
 
+    @Test
+    void preservesCrossDateIdenticalEventsWithSameEntityWhileDeduplicatingSameDayDuplicates() {
+        MemoryEvent dec20 = eventWithEntities("e-dec20", "日常巡检", EventType.OBSERVATION,
+                "今天完成巡检。", List.of("甲机房"), Instant.parse("2026-12-20T09:00:00Z"));
+        MemoryEvent dec20Dup = eventWithEntities("e-dec20-dup", "日常巡检", EventType.OBSERVATION,
+                "今天完成巡检。", List.of("甲机房"), Instant.parse("2026-12-20T09:05:00Z"));
+        MemoryEvent dec21 = eventWithEntities("e-dec21", "日常巡检", EventType.OBSERVATION,
+                "今天完成巡检。", List.of("甲机房"), Instant.parse("2026-12-21T09:00:00Z"));
+
+        ContextPack pack = selector.select(
+                RecallRequest.of("日常巡检", 5, 1500),
+                List.of(dec20, dec20Dup, dec21),
+                List.of(),
+                List.of(),
+                Map.of()
+        );
+
+        assertFalse(pack.abstained());
+        List<String> ids = pack.selectedMemories().stream().map(m -> m.eventId()).toList();
+        assertEquals(2, ids.size(), "Cross-date inspections must both be recalled while same-day duplicate collapses");
+        assertTrue(ids.contains("e-dec20"));
+        assertTrue(ids.contains("e-dec21"));
+    }
+
     private static MemoryEvent event(String id, String topic, EventType type, String content, Instant learnedAt) {
         return eventWithEntities(id, topic, type, content, List.of(), learnedAt);
     }

@@ -5,9 +5,12 @@ import com.jinjin.memory.domain.EventType;
 import com.jinjin.memory.domain.MemoryEvent;
 import com.jinjin.memory.domain.RecallRequest;
 import com.jinjin.memory.domain.SelectedMemory;
+import com.jinjin.memory.domain.TemporalRange;
 import com.jinjin.memory.infrastructure.util.TextNormalizer;
 import com.jinjin.memory.infrastructure.util.TokenEstimator;
 
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -243,7 +246,21 @@ public class ContextPackSelector {
                 .distinct()
                 .reduce((a, b) -> a + "," + b)
                 .orElse("");
-        return contentKey + "|" + entitiesKey;
+        String dateKey = occurredDateKey(event.occurredTime());
+        return contentKey + "|" + entitiesKey + "|" + dateKey;
+    }
+
+    private static String occurredDateKey(TemporalRange range) {
+        if (range == null || range.start() == null) {
+            return "";
+        }
+        ZoneId zone = ZoneId.systemDefault();
+        LocalDate startDate = range.start().atZone(zone).toLocalDate();
+        if (range.end() == null) {
+            return startDate.toString();
+        }
+        LocalDate endDate = range.end().atZone(zone).toLocalDate();
+        return startDate.equals(endDate) ? startDate.toString() : startDate + ".." + endDate;
     }
 
     private void applyTimelineCorrections(

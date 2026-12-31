@@ -15,6 +15,7 @@ import java.util.Optional;
 public class JsonlMemoryGraphRepository implements MemoryGraphRepository {
     private final Path nodesFile;
     private final Path linksFile;
+    private final Object ioLock = new Object();
 
     public JsonlMemoryGraphRepository(Path graphDir) {
         this.nodesFile = graphDir.resolve("nodes.jsonl");
@@ -38,7 +39,9 @@ public class JsonlMemoryGraphRepository implements MemoryGraphRepository {
         if (nodes == null || nodes.isEmpty()) {
             return;
         }
-        JsonlFileStore.appendLines(nodesFile, nodes.stream().map(this::toJsonLine).toList());
+        synchronized (ioLock) {
+            JsonlFileStore.appendLines(nodesFile, nodes.stream().map(this::toJsonLine).toList());
+        }
     }
 
     @Override
@@ -51,23 +54,54 @@ public class JsonlMemoryGraphRepository implements MemoryGraphRepository {
         if (links == null || links.isEmpty()) {
             return;
         }
-        JsonlFileStore.appendLines(linksFile, links.stream().map(this::toJsonLine).toList());
+        synchronized (ioLock) {
+            JsonlFileStore.appendLines(linksFile, links.stream().map(this::toJsonLine).toList());
+        }
     }
 
     @Override
     public List<MemoryNode> loadNodes() throws IOException {
-        return JsonlFileStore.readLines(nodesFile, this::nodeFromJson);
+        synchronized (ioLock) {
+            return JsonlFileStore.readLines(nodesFile, this::nodeFromJson);
+        }
     }
 
     @Override
     public void clear() throws IOException {
-        JsonlFileStore.clear(nodesFile);
-        JsonlFileStore.clear(linksFile);
+        synchronized (ioLock) {
+            JsonlFileStore.clear(nodesFile);
+            JsonlFileStore.clear(linksFile);
+        }
     }
 
     @Override
     public List<MemoryLink> loadLinks() throws IOException {
-        return JsonlFileStore.readLines(linksFile, this::linkFromJson);
+        synchronized (ioLock) {
+            return JsonlFileStore.readLines(linksFile, this::linkFromJson);
+        }
+    }
+
+    @Override
+    public void deleteTraceNode(String eventId) throws IOException {
+        if (eventId == null || eventId.isBlank()) {
+            return;
+        }
+        synchronized (ioLock) {
+            List<MemoryNode> existingNodes = JsonlFileStore.readLines(nodesFile, this::nodeFromJson);
+            List<MemoryNode> remainingNodes = existingNodes.stream()
+                    .filter(node -> !(node.layer() == MemoryLayer.TRACE && eventId.equals(node.id())))
+                    .toList();
+            if (remainingNodes.size() != existingNodes.size()) {
+                JsonlFileStore.writeLines(nodesFile, remainingNodes.stream().map(this::toJsonLine).toList());
+            }
+            List<MemoryLink> existingLinks = JsonlFileStore.readLines(linksFile, this::linkFromJson);
+            List<MemoryLink> remainingLinks = existingLinks.stream()
+                    .filter(link -> !eventId.equals(link.fromNodeId()) && !eventId.equals(link.toNodeId()))
+                    .toList();
+            if (remainingLinks.size() != existingLinks.size()) {
+                JsonlFileStore.writeLines(linksFile, remainingLinks.stream().map(this::toJsonLine).toList());
+            }
+        }
     }
 
     private String toJsonLine(MemoryNode node) {

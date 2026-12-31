@@ -18,12 +18,9 @@ public class PostgresMemoryTimelineRepository implements MemoryTimelineRepositor
             INSERT INTO memory_event_relations (
                 id, namespace, topic_key, from_event_id, to_event_id, relation_type, confidence
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (id) DO UPDATE SET
+            ON CONFLICT (namespace, from_event_id, to_event_id, relation_type) DO UPDATE SET
                 topic_key = EXCLUDED.topic_key,
-                from_event_id = EXCLUDED.from_event_id,
-                to_event_id = EXCLUDED.to_event_id,
-                relation_type = EXCLUDED.relation_type,
-                confidence = EXCLUDED.confidence
+                confidence = GREATEST(memory_event_relations.confidence, EXCLUDED.confidence)
             """;
 
     private final DataSource dataSource;
@@ -85,6 +82,23 @@ public class PostgresMemoryTimelineRepository implements MemoryTimelineRepositor
             }
             PostgresJdbc.executeBatch(connection, INSERT_SQL, relations, (conn, ps, relation) -> bind(ps, relation));
         });
+    }
+
+    @Override
+    public void deleteRelationsForEvent(String eventId) throws IOException {
+        if (eventId == null || eventId.isBlank()) {
+            return;
+        }
+        String sql = "DELETE FROM memory_event_relations WHERE namespace = ? AND (from_event_id = ? OR to_event_id = ?)";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, namespace);
+            ps.setString(2, eventId);
+            ps.setString(3, eventId);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IOException("删除 PostgreSQL memory_event_relations 失败: " + e.getMessage(), e);
+        }
     }
 
     private void bind(PreparedStatement ps, MemoryEventRelation relation) throws SQLException {
