@@ -27,6 +27,10 @@ final class SearchQueryProfile {
         return new SearchQueryProfile(query == null ? "" : query);
     }
 
+    int normalizedLength() {
+        return normalized.length();
+    }
+
     double lexicalScore(MemoryEvent event, List<String> reasons) {
         String content = TextNormalizer.normalize(event.content());
         String title = TextNormalizer.normalize(event.title());

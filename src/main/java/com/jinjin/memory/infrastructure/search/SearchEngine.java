@@ -14,6 +14,7 @@ import java.util.Optional;
 
 public class SearchEngine {
     private static final double MIN_RELEVANCE_SCORE = 18.0;
+    private static final double MIN_SHORT_QUERY_RELEVANCE_SCORE = 12.0;
 
     public List<SearchResult> search(String query, List<MemoryEvent> records, int limit) {
         return search(query, records, limit, Optional.empty());
@@ -27,9 +28,12 @@ public class SearchEngine {
     ) {
         QueryTerms terms = QueryTerms.from(query);
         SearchQueryProfile profile = SearchQueryProfile.of(query);
+        double minScore = profile.normalizedLength() > 0 && profile.normalizedLength() <= 4
+                ? MIN_SHORT_QUERY_RELEVANCE_SCORE
+                : MIN_RELEVANCE_SCORE;
         return records.stream()
                 .map(record -> score(record, terms, profile, understanding))
-                .filter(result -> result.score() >= MIN_RELEVANCE_SCORE)
+                .filter(result -> result.score() >= minScore)
                 .sorted(Comparator.comparing(SearchResult::score).reversed()
                         .thenComparing(result -> result.record().learnedAt(), Comparator.reverseOrder()))
                 .filter(result -> profile.hasSufficientEvidence(result.record())

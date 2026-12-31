@@ -43,21 +43,25 @@ import com.jinjin.memory.infrastructure.util.TextNormalizer;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
-import java.util.LinkedHashMap;
 
 public class DefaultMemoryService implements MemoryEngine, MemoryCommandService, MemoryQueryService {
     private static final int EMBED_BATCH_SIZE = 32;
     private static final int SEARCH_CANDIDATE_CAP = 6000;
     private static final int SEARCH_RECENT_FALLBACK = 4000;
+    static final long DUPLICATE_RETRY_WINDOW_SECONDS = 5L;
+    static final Duration DUPLICATE_RETRY_WINDOW = Duration.ofSeconds(DUPLICATE_RETRY_WINDOW_SECONDS);
 
     private final MemoryRepository repository;
     private final MemoryGraphRepository graphRepository;
@@ -193,9 +197,84 @@ public class DefaultMemoryService implements MemoryEngine, MemoryCommandService,
         return record;
     }
 
-    private static boolean isExactDuplicate(MemoryEvent existing, MemoryEvent incoming) {
-        return existing.eventType() == incoming.eventType()
-                && TextNormalizer.normalize(existing.content()).equals(TextNormalizer.normalize(incoming.content()));
+    /**
+     * Lossless idempotency guard: only suppresses accidental identical retries within a strict 5-second window
+     * when every semantic field (type, topic, content, entities, tags, source, occurredTime start & end) matches.
+     */
+    static boolean isExactDuplicate(MemoryEvent existing, MemoryEvent incoming) {
+        if (existing == null || incoming == null) {
+            return false;
+        }
+        if (existing.eventType() != incoming.eventType()) {
+            return false;
+        }
+        if (existing.learnedAt() == null || incoming.learnedAt() == null) {
+            return false;
+        }
+        if (!withinRetryWindow(existing.learnedAt(), incoming.learnedAt())) {
+            return false;
+        }
+        if (!TextNormalizer.normalize(existing.topicKey()).equals(TextNormalizer.normalize(incoming.topicKey()))) {
+            return false;
+        }
+        if (!TextNormalizer.normalize(existing.content()).equals(TextNormalizer.normalize(incoming.content()))) {
+            return false;
+        }
+        if (!normalizedSet(existing.entities()).equals(normalizedSet(incoming.entities()))) {
+            return false;
+        }
+        if (!normalizedSet(existing.tags()).equals(normalizedSet(incoming.tags()))) {
+            return false;
+        }
+        String existingSource = existing.source() == null ? "" : existing.source().trim().toLowerCase(Locale.ROOT);
+        String incomingSource = incoming.source() == null ? "" : incoming.source().trim().toLowerCase(Locale.ROOT);
+        if (!existingSource.equals(incomingSource)) {
+            return false;
+        }
+        return sameOccurredSemantics(existing.occurredTime(), incoming.occurredTime());
+    }
+
+    private static boolean sameOccurredSemantics(TemporalRange left, TemporalRange right) {
+        if (left == null && right == null) {
+            return true;
+        }
+        if (left == null || right == null) {
+            return false;
+        }
+        if (left.precision() != right.precision()) {
+            return false;
+        }
+        if (!TextNormalizer.normalize(left.originalExpression())
+                .equals(TextNormalizer.normalize(right.originalExpression()))) {
+            return false;
+        }
+        return withinRetryWindowNullable(left.start(), right.start())
+                && withinRetryWindowNullable(left.end(), right.end());
+    }
+
+    private static boolean withinRetryWindowNullable(Instant left, Instant right) {
+        if (left == null || right == null) {
+            return left == right;
+        }
+        return withinRetryWindow(left, right);
+    }
+
+    private static boolean withinRetryWindow(Instant left, Instant right) {
+        return Duration.between(left, right).abs().compareTo(DUPLICATE_RETRY_WINDOW) <= 0;
+    }
+
+    private static Set<String> normalizedSet(List<String> values) {
+        if (values == null || values.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> set = new LinkedHashSet<>();
+        for (String value : values) {
+            String norm = TextNormalizer.normalize(value);
+            if (!norm.isBlank()) {
+                set.add(norm);
+            }
+        }
+        return set;
     }
 
     private static List<String> mergeDistinct(List<String> first, List<String> second) {
